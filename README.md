@@ -343,6 +343,15 @@ with jaz.ConfigOverride(llm=MockLLM(scripted)):
 
 The configured model id is sent verbatim: JAZ neither strips nor rewrites a `provider/` prefix, so write the id the backend's own documentation uses. A backend is chosen by configuring it, not by prefixing the model — the prefix tells the configured backend which provider to route to, and a backend that does not route (`SGLangLLM`) sends the id to its own server verbatim.
 
+### Weight-space programming example
+
+The [weight-space programming example](examples/weight_space_programming/README.md)
+uses a custom protocol and REPL to connect JAZ to an isolated model-editing worker.
+It includes an optional packaged GPU worker, API spending reservations and recovery,
+and offline and GPU smoke tests. Dependencies are scoped to separate controller and
+worker environments. This is a research integration; its interface lives outside
+the stable `jaz` package API.
+
 ## Architecture
 
 ```
