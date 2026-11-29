@@ -1,8 +1,7 @@
 """The persistent, user-scoped credentials store: ``~/.jaz/credentials.json``.
 
 Keys are stored per provider tag — the provider prefix of a model string (``"openai"`` for
-``"openai/gpt-5-mini"``), which is also the name the console's ``set_credential('<provider>')``
-takes::
+``"openai/gpt-5-mini"``), which is also the name the console's ``/login <provider>`` takes::
 
     {
       "openai": {"api_key": "sk-..."},
@@ -46,7 +45,7 @@ neither. If a key stored here seems to be ignored, check for an exported variabl
 # nowhere else.
 #
 # So the rule is: resolution must stay uncached because a cache would break the "takes effect from
-# the next agent run — no restart needed" promise that `jaz._console.set_credential` makes. The
+# the next agent run — no restart needed" promise that the console's `/login` makes. The
 # failure mode a cache invites ("I set my key and it still says not found") is exactly the one that
 # wastes an afternoon.
 #
@@ -78,6 +77,7 @@ from typing import Any
 # Aliased private: this module is public, so a bare import would make `jaz.credentials.
 # config_dir` a reachable, unadvertised name. Neither is handed to a caller — the
 # published path question is answered by `credentials_path()`.
+from ._agent_code import refuse_agent_caller as _refuse_agent_caller
 from ._paths import config_dir as _config_dir
 from ._paths import ensure_config_dir as _ensure_config_dir
 
@@ -116,7 +116,15 @@ def load_credentials() -> Mapping[str, Mapping[str, Any]]:
     Raises:
         ValueError: The file exists but is not a JSON object of per-provider objects. The
             message names the path but never the stored values.
+        PermissionError: When called directly from an agent's REPL code.
     """
+    # The store is the host's: an agent that was passed the `jaz` module must not read a key
+    # through it or change one. Implementation choice, not decided by the user: it extends the
+    # console's protection of this file to jaz's own functions, each of which begins with this
+    # call. What counts as agent code is in `jaz._agent_code`.
+    _refuse_agent_caller(
+        "jaz.credentials.load_credentials()", "stored credentials belong to the host."
+    )
     # Every error message here is written to avoid echoing file *contents*: a credentials
     # file that fails to parse is exactly the file whose bytes must not land in a traceback,
     # a CI log, or a pasted bug report. `json.JSONDecodeError`'s message carries a position
@@ -164,7 +172,13 @@ def resolve_credential(provider: str, field: str = API_KEY_FIELD) -> str | None:
     This is the opt-in hook: the store only takes effect for a backend that calls it. The default
     :class:`~jaz.llm.LiteLLM` backend calls it per request, with the provider it routes the model
     to. A custom backend that never calls it will not read a key stored under its tag.
+
+    Raises:
+        PermissionError: When called directly from an agent's REPL code.
     """
+    _refuse_agent_caller(
+        "jaz.credentials.resolve_credential()", "stored credentials belong to the host."
+    )
     # Non-string values (a number, a nested object) are treated as absent rather than
     # returned: the caller puts this straight into an Authorization header, and a wrong
     # TYPE there fails deep inside the HTTP layer with an unrelated-looking error. Falling
@@ -183,14 +197,16 @@ def _set_credential(provider: str, value: str, field: str = API_KEY_FIELD) -> st
     providers' entries are preserved. Takes effect for the next agent run in this process —
     no restart needed.
 
-    There is no remove/list counterpart yet: rotate or delete a key by editing the JSON file
-    at :func:`credentials_path` directly.
+    :func:`_delete_credential` removes one; :func:`load_credentials` lists them.
 
     Raises:
         ValueError: ``provider`` or ``value`` is empty, or the existing file is malformed.
     """
+    _refuse_agent_caller(
+        "jaz.credentials._set_credential()", "stored credentials belong to the host."
+    )
     # Private on purpose — the underscore is the SDK/CLI boundary, not an implementation
-    # detail. `jaz._console.set_credential` is the supported spelling; see the rule beside
+    # detail. The console's `/login` is the supported spelling; see the rule beside
     # `"credentials"` in `jaz/__init__.py:__all__` for why writing is a CLI act.
     #
     # Returns a LOCATION STRING rather than a `Path`. The only
@@ -215,6 +231,36 @@ def _set_credential(provider: str, value: str, field: str = API_KEY_FIELD) -> st
     existing[provider] = entry
 
     _ensure_config_dir()
+    path = credentials_path()
+    _write_private_json(path, existing)
+    return str(path)
+
+
+def _delete_credential(provider: str, field: str = API_KEY_FIELD) -> str | None:
+    """Remove ``provider``'s stored ``field``, returning the location it was removed from, or
+    ``None`` when there was none to remove.
+
+    Other providers' entries, and the provider's other fields, are preserved; an entry left
+    with no fields is dropped.
+
+    Raises:
+        ValueError: the existing file is malformed.
+    """
+    _refuse_agent_caller(
+        "jaz.credentials._delete_credential()", "stored credentials belong to the host."
+    )
+    # Private for the same reason as `_set_credential`: removing a credential is a CLI act (the
+    # console's `/logout`). A malformed file propagates rather than being rewritten, for the
+    # reason given there.
+    existing = dict(load_credentials())
+    entry = dict(existing.get(provider) or {})
+    if field not in entry:
+        return None
+    del entry[field]
+    if entry:
+        existing[provider] = entry
+    else:
+        del existing[provider]
     path = credentials_path()
     _write_private_json(path, existing)
     return str(path)

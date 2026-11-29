@@ -6,7 +6,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "jaz-lang"
-version = "0.2.0b1"
+version = "0.2.0b2"
 description = "JAZ: The language of building and optimizing LLM-agents"
 authors = [
     { name = "Zhening Li", email = "zli11010@mit.edu" },
@@ -24,6 +24,7 @@ dependencies = [
     "typing-extensions>=4.13.0",
     "pathspec>=0.12",
     "litellm[mcp]>=1.105.0",
+    "prompt-toolkit>=3.0.52",
 ]
 
 [project.scripts]

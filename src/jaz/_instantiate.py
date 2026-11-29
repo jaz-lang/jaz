@@ -14,7 +14,7 @@ Four concerns live here (the first three used to sit inside :mod:`jaz._config`):
   makes the ergonomic authored form and the structural ``{tag, params}`` form the same config.
 * **Rejection.** One error builder that lists every unknown option.
 * **Introspection.** :func:`declared_init_keys` — the schema itself, read off a component's
-  ``__init__``; what the console's settings view walks for every component.
+  ``__init__``; :func:`build_config` reads it to tell whether a component takes a ``model``.
 
 Keeping them here rather than next to the schema is the point. Migration is a *preprocessing
 pass*: it rewrites the input and lets the rest of the machinery stay ignorant of the history.
@@ -47,15 +47,13 @@ _DEFAULT_LANGUAGE = "python"
 
 __all__ = [
     "build_config",
-    "declared_init_keys",
     "unknown_option_error",
 ]
 
 # This list is the module's surface *to the rest of the package*: the names another module under
 # `src/jaz` imports. `build_config` is here because every source of config-as-data invokes it —
 # the console most of all, plus the user-settings file;
-# `unknown_option_error` because `config` raises it from its own validation; and
-# `declared_init_keys` because the console reads it to render a component's settings.
+# and `unknown_option_error` because `config` raises it from its own validation.
 #
 # `_normalize_group` was never listed — it is `build_config`'s internal. `Resolver`, `Resolvers`
 # and `build_component` are the same thing and were listed anyway: the two aliases annotate this

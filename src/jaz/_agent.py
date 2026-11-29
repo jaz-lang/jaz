@@ -17,6 +17,7 @@ from ._provenance import (
     to_wire_messages,
 )
 from ._subinvoke import Subinvoke
+from ._thread import Thread
 from ._tokens import set_tokens, tokens_of
 from .exceptions import (
     MissingDropTargetError,
@@ -156,6 +157,8 @@ class Agent:
         # return value now (the wire projection moved to _to_wire), so the data dependency that
         # justified a separate channel is gone and only that plumbing remains.
         self._pending_shown_messages: list[MessageDict] | None = None
+        # The thread this agent's invoke continues, when it was given one (`_open_session`).
+        self._thread: Thread | None = None
 
     def _reset_per_query_state(self) -> None:
         """Clear the per-query side-channels before a query runs."""
@@ -415,8 +418,10 @@ class Agent:
         """Stamp every message in the initial seed as ``MessageKind.SEED``.
 
         ``messages`` is exactly ``render_initial_message_list``'s output, taken before any
-        turn has run, so the whole list *is* the seed by definition — not just the system +
-        user prompt. Stamping all of it (rather than picking out roles by position) is both
+        turn of the invoke has run, so the whole list *is* the seed by definition — not just
+        the system + user prompt. (An invoke that continues a :class:`~jaz._thread.Thread`
+        passes that output without its system messages, which then follow the earlier
+        invokes' turns.) Stamping all of it (rather than picking out roles by position) is both
         simpler and correct for any protocol: ``CodeOnlyProtocol`` renders ``[system, user]``,
         but a custom protocol may seed extra context (e.g. few-shot ``assistant`` examples),
         and those are just as much the seed. Role no longer needs to disambiguate a kind
@@ -696,7 +701,7 @@ class Agent:
                 # are InvokeEnter-only — #481. Per-turn namespace binds go through
                 # AddToNamespace/DropFromNamespace above.)
                 exec_result = self.repl_template.exec(
-                    state, span.committed_code, str(iteration)
+                    state, span.committed_code, self._next_code_id(iteration)
                 )
             span.complete(exec_result=exec_result)
 
@@ -837,6 +842,128 @@ class Agent:
             inputs = {**inputs, **added}  # renders in the prompt, and binds in the REPL
         return inputs
 
+    def _open_session(
+        self,
+        thread: Thread | None,
+        inputs: dict[str, object],
+        scope: dict[str, object],
+        *,
+        subinvoke: Subinvoke | None,
+        repl_history_withheld: bool,
+    ) -> tuple[object, list[MessageDict]]:
+        """Build this invoke's REPL state and opening messages, or take up ``thread``'s.
+
+        Shared by the sync and async paths. ``inputs`` are the committed inputs (after the
+        ``AddInputs`` / ``DropInputs`` fold) and ``subinvoke`` the primitive to bind, ``None``
+        when a ``DisableRecursion`` withheld it. Given a ``thread`` that no invoke has opened,
+        what is built here is left on it for the next invoke to continue.
+        """
+        self._thread = thread
+        if thread is not None and thread.is_open:
+            return self._continue_thread(
+                thread,
+                inputs,
+                scope,
+                subinvoke=subinvoke,
+                repl_history_withheld=repl_history_withheld,
+            )
+        # The configured REPL is a stateless template; `initialize` returns this run's
+        # per-invoke state (#1058), threaded into every exec. The REPL namespace is DERIVED
+        # from the committed inputs here, so it reflects the effect fold by construction
+        # rather than by being folded alongside it. The session id keeps the filenames of two
+        # sessions' code apart in `linecache`.
+        state = self.repl_template.initialize(
+            inputs={**scope, **inputs},
+            subinvoke=subinvoke if thread is None else thread.relay(subinvoke),
+            session_id=uuid.uuid4().hex[:8],
+            repl_history_withheld=repl_history_withheld,
+        )
+        # The protocol opener gets the config template (it reads only config: description,
+        # history description), and the primitive itself to describe, not a thread's relay.
+        messages = self.protocol.render_initial_message_list(
+            inputs,
+            scope,
+            self.repl_template,
+            subinvoke=subinvoke,
+            repl_history_withheld=repl_history_withheld,
+        )
+        # A custom BaseProtocol must return a non-empty opener. Guard it loudly here (the
+        # load-bearing half of the old iteration-0 footer assert, #705): an empty list
+        # otherwise slips past _stamp_seed_provenance and surfaces later as a muddier
+        # empty-message-list error at the first query.
+        assert messages, "render_initial_message_list returned an empty opener"
+        self._stamp_seed_provenance(messages)
+        if thread is not None:
+            # Before the first query, so that an invoke that fails or is interrupted leaves
+            # a thread the next one can continue.
+            thread.state, thread.messages = state, messages
+        return state, messages
+
+    def _continue_thread(
+        self,
+        thread: Thread,
+        inputs: dict[str, object],
+        scope: dict[str, object],
+        *,
+        subinvoke: Subinvoke | None,
+        repl_history_withheld: bool,
+    ) -> tuple[object, list[MessageDict]]:
+        """Open this invoke's turn in ``thread``: bind its inputs in the thread's REPL state
+        and append the user message that renders them. See :class:`~jaz._thread.Thread` for
+        what the first invoke fixed."""
+        state, messages = thread.state, thread.messages
+        assert messages is not None
+        thread.follow(subinvoke)
+        repl = self.repl_template
+        bound = {**scope, **inputs}
+        # Through the REPL's own namespace methods, so that any REPL can be continued. A
+        # name that already holds the same object is left as it is; one that holds another
+        # is dropped first, which is how a name is bound again (`add_to_namespace` refuses
+        # to overwrite).
+        namespace = repl.get_namespace(state)
+        rebound = {
+            name
+            for name, value in bound.items()
+            if name in namespace and namespace[name] is not value
+        }
+        repl.drop_from_namespace(state, rebound)
+        repl.add_to_namespace(
+            state,
+            {
+                name: value
+                for name, value in bound.items()
+                if name not in namespace or name in rebound
+            },
+        )
+        # The turn's message is the opener without its system messages, so that the
+        # protocol renders a later turn's inputs exactly as it renders the first's and has
+        # no second method to keep in step. It costs rendering a system prompt that is
+        # thrown away. It offers `invoke` only where the first invoke bound one: the message
+        # and the REPL must agree, as `effective_subinvoke` makes them for one invoke.
+        opener = self.protocol.render_initial_message_list(
+            inputs,
+            scope,
+            repl,
+            subinvoke=subinvoke if thread.binds_invoke else None,
+            repl_history_withheld=repl_history_withheld,
+        )
+        turn = [message for message in opener if message.get("role") != "system"]
+        assert turn, "render_initial_message_list returned no message for the turn"
+        self._stamp_seed_provenance(turn)
+        messages.extend(turn)
+        return state, messages
+
+    def _next_code_id(self, iteration: int) -> str:
+        """The id of the code this iteration is about to run: the iteration, or in a thread
+        the number of the run within it, since a later invoke's iterations start at 0 again
+        and the REPL names each run's source by this id."""
+        thread = self._thread
+        if thread is None:
+            return str(iteration)
+        code_id = str(thread.steps)
+        thread.steps += 1
+        return code_id
+
     def invoke(
         self,
         *,
@@ -847,6 +974,7 @@ class Agent:
         parent_repl_iteration: int | None,
         scope: dict[str, object] | None = None,
         inputs: dict[str, object],
+        thread: Thread | None = None,
     ) -> object:
         # The return type is no longer a param (#568): it is declared by a ReturnType(...) hook
         # that renders the <return_type> prompt and enforces the type via effects, so the agent /
@@ -902,9 +1030,6 @@ class Agent:
             # adds, so a key both added and dropped ends added. An added value lands in both the
             # prompt dict and the REPL namespace, exactly as a top-level input does.
             inputs = self._apply_input_effects(span.ctx, inputs, scope)
-            # The REPL namespace is DERIVED from the committed inputs, so it reflects the fold by
-            # construction rather than by being folded alongside it.
-            bound = {**scope, **inputs}
             # InvokeSend — fires iff the input committed. The add/drop fold above IS the
             # commit of this invoke's input set, so Send fires here with the committed
             # resolved inputs (what InvokeEnter.inputs would have been had it carried the
@@ -935,10 +1060,6 @@ class Agent:
             # `jaz.repl._repl_history`).
             repl_history_withheld = span.ctx.repl_history_withheld
 
-            # Generate unique session ID to prevent linecache collisions between
-            # sessions
-            session_id = uuid.uuid4().hex[:8]
-
             # Build the REPL state and the opening prompt only when no result was supplied at
             # Send: a SupplyInvokeResult short-circuits the whole invoke, and `initialize` resolves
             # the invoke's inputs (possibly with I/O) while `render_initial_message_list` can run
@@ -948,35 +1069,18 @@ class Agent:
             state: object | None = None
             messages: list[MessageDict] | None = None
             if span.supplied is None:
-                # The configured REPL is a stateless template; `initialize` returns this run's
-                # per-invoke state (#1058), threaded into every exec below. The protocol opener still
-                # gets the config template (it reads only config: description, history description).
-                state = self.repl_template.initialize(
-                    inputs=bound,
-                    subinvoke=effective_subinvoke,
-                    session_id=session_id,
-                    repl_history_withheld=repl_history_withheld,
-                )
-
-                messages = self.protocol.render_initial_message_list(
+                state, messages = self._open_session(
+                    thread,
                     inputs,
                     scope,
-                    self.repl_template,
                     subinvoke=effective_subinvoke,
                     repl_history_withheld=repl_history_withheld,
                 )
-                # A custom BaseProtocol must return a non-empty opener. Guard it loudly
-                # here (the load-bearing half of the old iteration-0 footer assert, #705): an
-                # empty list otherwise slips past _stamp_seed_provenance and surfaces later as a
-                # muddier empty-message-list error at the first query.
-                assert messages, "render_initial_message_list returned an empty opener"
-
-                self._stamp_seed_provenance(messages)
 
             # (Invoke-level AddInputs/DropInputs were already folded into `inputs` above via
-            # _apply_input_effects, and `bound` derived from the result, before the REPL and
-            # prompt were built — so added inputs are bound in `repl` and rendered in `messages`,
-            # and dropped inputs are absent from both. No post-init REPL mutation needed.)
+            # _apply_input_effects, before the REPL and prompt were built — so added inputs are
+            # bound in `repl` and rendered in `messages`, and dropped inputs are absent from
+            # both. No post-init REPL mutation needed.)
 
             # The loop is unbounded; termination is owned by effects — a terminal
             # RETURN/RAISE result, or a governance-emitted Abort. The hard iteration cap
@@ -988,7 +1092,8 @@ class Agent:
             # Iteration numbering is 0-based, everywhere and without exception (#719, executive
             # call): the first turn is iteration 0, and every surface that reports it — the console
             # prefix, the loggers, ATIF ``extra.iteration``, ``iter_N/`` trace dirs, the REPL
-            # traceback filename — shows the same number this loop holds. ``itertools.count()``
+            # traceback filename — shows the same number this loop holds (but for the filename
+            # in a `Thread`, which numbers runs across its invokes: `_next_code_id`). ``itertools.count()``
             # rather than a hand-rolled counter so the 0 start is stated once, structurally.
             #
             # The alternative, and the reason this is worth a comment: most agent frameworks keep a
@@ -1182,7 +1287,7 @@ class Agent:
                 # AddInputs/DropInputs are InvokeEnter-only — #481. Per-turn namespace binds go
                 # through AddToNamespace/DropFromNamespace above.)
                 exec_result = await self.repl_template.aexec(
-                    state, span.committed_code, str(iteration)
+                    state, span.committed_code, self._next_code_id(iteration)
                 )
             span.complete(exec_result=exec_result)
 
@@ -1198,6 +1303,7 @@ class Agent:
         parent_repl_iteration: int | None,
         scope: dict[str, object] | None = None,
         inputs: dict[str, object],
+        thread: Thread | None = None,
     ) -> object:
         # The return type is a ReturnType(...) hook now (#568), not a param — see `invoke`.
         # Mirrors the sync `invoke` path — including keeping `inputs` (explicit kwargs)
@@ -1230,8 +1336,6 @@ class Agent:
             # rationale). Adds render+bind, drops un-pass from both; drops run first, so an add
             # wins on overlap.
             inputs = self._apply_input_effects(span.ctx, inputs, scope)
-            # Derived from the committed inputs, as in sync invoke().
-            bound = {**scope, **inputs}
             # InvokeSend — fires iff the input committed (see the sync path's comment):
             # right after the add/drop fold, never on an enter-time abort. An Abort here
             # raises out of this call (the span closed Aborted).
@@ -1247,41 +1351,22 @@ class Agent:
             # invoke()).
             repl_history_withheld = span.ctx.repl_history_withheld
 
-            session_id = uuid.uuid4().hex[:8]
-
             # Build the REPL state and the opening prompt only when no result was supplied at Send
             # (the sync path documents why); they stay None for a supplied invoke, which the loop
             # below short-circuits before reading either.
             state: object | None = None
             messages: list[MessageDict] | None = None
             if span.supplied is None:
-                # The configured REPL is a stateless template; `initialize` returns this run's
-                # per-invoke state (#1058). The protocol opener still gets the config template.
-                state = self.repl_template.initialize(
-                    inputs=bound,
-                    subinvoke=effective_subinvoke,
-                    session_id=session_id,
-                    repl_history_withheld=repl_history_withheld,
-                )
-
-                messages = self.protocol.render_initial_message_list(
+                state, messages = self._open_session(
+                    thread,
                     inputs,
                     scope,
-                    self.repl_template,
                     subinvoke=effective_subinvoke,
                     repl_history_withheld=repl_history_withheld,
                 )
-                # A custom BaseProtocol must return a non-empty opener. Guard it loudly
-                # here (the load-bearing half of the old iteration-0 footer assert, #705): an
-                # empty list otherwise slips past _stamp_seed_provenance and surfaces later as a
-                # muddier empty-message-list error at the first query.
-                assert messages, "render_initial_message_list returned an empty opener"
 
-                self._stamp_seed_provenance(messages)
-
-            # (AddInputs/DropInputs already folded into `inputs` above via _apply_input_effects,
-            # with `bound` derived from the result — no post-init REPL mutation needed; see sync
-            # invoke().)
+            # (AddInputs/DropInputs already folded into `inputs` above via _apply_input_effects
+            # — no post-init REPL mutation needed; see sync invoke().)
 
             # ``i`` is 0-based, as in sync invoke() — see the iteration-numbering note there (#719).
             for i in itertools.count():

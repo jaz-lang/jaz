@@ -1,6 +1,7 @@
 from __future__ import annotations
 
-from collections.abc import Callable, Iterable, Mapping
+from collections.abc import Callable, Iterable, Iterator, Mapping
+from contextlib import contextmanager
 from contextvars import ContextVar, Token
 from dataclasses import dataclass, field
 from dataclasses import fields as dataclass_fields
@@ -8,6 +9,7 @@ from functools import cached_property
 from types import MappingProxyType
 from typing import Any
 
+from jaz._agent_code import refuse_agent_caller
 from jaz._sentinel import UNSET, UnsetType
 from jaz.exceptions import ConfigOverrideActivationError
 
@@ -564,7 +566,29 @@ def configure(
         jaz.configure(repl=PythonREPL(exec_timeout=60))
         jaz.configure(llm=LiteLLM(model="openai/gpt-5-mini", temperature=0.7))
 
+    Raises:
+        PermissionError: When called directly from an agent's REPL code. These settings are
+            the host's: an agent that holds the ``jaz`` module configures its own sub-invokes
+            with a :class:`ConfigOverride`. A host function the agent calls may still call
+            this, and only code run by :class:`PythonREPL` is recognised.
     """
+    # Executive call (user, 2026-11-19): an agent must not be able to change its host's settings,
+    # as a coding agent cannot edit the configuration its harness loads. Claude Code treats the
+    # directory it loads settings from as a protected path, where a write is prompted for or
+    # denied (https://code.claude.com/docs/en/permission-modes.md#protected-paths), and Codex
+    # keeps `.codex` read-only inside writable roots
+    # (https://learn.chatgpt.com/docs/agent-approvals-security). Here the agent's code runs in
+    # the host's process and holds this function whenever a host passes it the module, so the
+    # refusal is made at the point of effect. A host that wants an agent to change a setting
+    # gives it a function that does so (the console's `set_model`); that call comes from host
+    # code and is allowed.
+    #
+    # What counts as a call from agent code, and what that leaves open, is in `jaz._agent_code`.
+    refuse_agent_caller(
+        "jaz.configure()",
+        "it sets the host's defaults for every later invoke. To configure a sub-invoke, pass "
+        "it an override: invoke(jaz.ConfigOverride(...), ...).",
+    )
     updates = _configured_fields(
         llm=llm,
         repl=repl,
@@ -575,6 +599,36 @@ def configure(
     # an ordinary partial write rather than a half-built object.
     Config._validate_update(updates)
     _base_settings.update(updates)
+
+
+@contextmanager
+def _settings_for_block(**updates: Any) -> Iterator[None]:
+    """Set base settings for a ``with`` block and put back what they replaced.
+
+    Unlike a :class:`ConfigOverride` this pushes no layer, so the block reads the live base: a
+    :func:`configure` made inside it is visible at once to :func:`get_config` and to every invoke
+    started afterwards. A setting that something else replaced during the block is left alone.
+    Blocks must nest, and an enclosing :class:`ConfigOverride` of the same setting still
+    shadows it.
+    """
+    # For the console, whose agent turns need a sandbox for the turn's extent and must still see
+    # a model switch made during it. A `ConfigOverride` cannot give both: `ConfigStack._folded`
+    # folds a non-empty stack once and keeps the result.
+    Config._validate_update(updates)
+    replaced = {
+        name: _base_settings[name] for name in updates if name in _base_settings
+    }
+    _base_settings.update(updates)
+    try:
+        yield
+    finally:
+        for name, value in updates.items():
+            if _base_settings.get(name) is not value:
+                continue
+            if name in replaced:
+                _base_settings[name] = replaced[name]
+            else:
+                del _base_settings[name]
 
 
 class ConfigOverride:

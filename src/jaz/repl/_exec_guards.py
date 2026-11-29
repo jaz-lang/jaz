@@ -286,6 +286,24 @@ _MEMORY_CHECK_INTERVAL = 0.1  # seconds
 # is bounded by this constant no matter how short the deadline was.
 _SIGALRM_RETRY_SECONDS = 2.0
 
+# How long an alarm deferred inside an event loop is held for the loop to exit (see
+# `_sigalrm_handler`). A teardown that does no waiting fits well inside it: observed, from an async
+# guard's last pop to `asyncio.run` returning, at most ~1ms on CPython 3.12.12/3.13.12/3.14.3 for
+# a plain run, a used default executor, an open async generator, a pending task, and `jaz.ainvoke`
+# with and without a `FileLogger`. A loop that keeps running past the guard gets its alarm this
+# much late for nothing, since it then lands in the loop anyway. Chosen by the implementer when
+# the user asked for the call to be made for them, over two alternatives:
+#   * reusing `_SIGALRM_RETRY_SECONDS` (2s). It also covers a teardown that waits on executor work
+#     still running (observed: a 0.3s `run_in_executor` job left running makes the 50ms bound
+#     raise in `select` inside `shutdown_default_executor`, where 2s raises after the loop; no
+#     unraisable, and the next `asyncio.run` worked), at the cost of 2s of lateness for every loop
+#     that keeps running, such as a nested `ainvoke` awaiting its next LLM call. jaz itself leaves
+#     no executor work behind, so the common case was weighed above that one.
+#   * holding only while the loop shuts down. It would save at most this bound, by keying on
+#     asyncio's internal function names per version, and still needs a bound for that same
+#     waiting teardown.
+_LOOP_EXIT_HOLD_SECONDS = 0.05
+
 
 def current_rss_bytes() -> int | None:
     """Current resident set size in bytes, or ``None`` if unavailable."""
@@ -430,6 +448,14 @@ class _GuardRegistry:
         self._heap_counter = itertools.count()  # heap tiebreaker
         self._sigalrm_installed = False
         self._in_critical_section = False  # defer handler raise during push/pop
+        # The deadline whose alarm was deferred with an event loop on the stack, and when the hold
+        # began (the first alarm after the deferral ended); see `_sigalrm_handler`.
+        self._sigalrm_hold: tuple[_DeadlineEntry, float | None] | None = None
+        # `defer_alarm.active`: this thread is between a guarded exec's first push and its body, or
+        # between its body and its last pop, where a raise would strand what was pushed; the
+        # handler defers rather than raise there (see `_active_guards`). Thread-local so a worker's
+        # exec can neither open nor close the main thread's window.
+        self.defer_alarm = threading.local()
         self._sigalrm_supported = hasattr(signal, "setitimer") and hasattr(
             signal, "SIGALRM"
         )
@@ -485,6 +511,10 @@ class _GuardRegistry:
         # the heap); the latch is what makes it unbounded. Harmless when Layer 2 never armed:
         # `cancelled` is read by nothing but the heap, and Layer 1 gates on `released`.
         entry.cancelled = True
+        # A deferred alarm held for this deadline (see `_sigalrm_handler`) ends with its exec.
+        hold = self._sigalrm_hold
+        if hold is not None and hold[0] is entry:
+            self._sigalrm_hold = None
         tid = threading.get_ident()
         with self._lock:
             stack = self._thread_stacks.get(tid)
@@ -720,6 +750,9 @@ class _GuardRegistry:
         # while the previous raise was still unwinding.
         self._prune()
         if self._sigalrm_heap:
+            # TODO(#1809): a delay past ~9.2e9 s overflows `setitimer` after `push` has added its entry.
+            # TODO(#1858): this one-shot arm can fire just before a blocking `select` and stay pending
+            # until it returns.
             delay = max(1e-4, self._sigalrm_heap[0][0] - _real_monotonic())
             signal.setitimer(signal.ITIMER_REAL, delay)
         else:
@@ -814,12 +847,66 @@ def _instrumented_thread_start(self: threading.Thread) -> None:
     _original_thread_start(self)
 
 
+_ASYNCIO_DIR = os.path.dirname(asyncio.__file__) + os.sep
+
+
+def _in_event_loop(frame: FrameType | None) -> bool:
+    """Whether an ``asyncio`` frame sits above the nearest sync guarded exec's frame."""
+    # Stopping at the sync exec keeps a loop *below* it (a sync exec run from a coroutine) from
+    # counting: its alarm lands in its own agent code, not in that loop's machinery.
+    while frame is not None:
+        code = frame.f_code
+        if code is guarded_exec.__code__ or code is guarded_eval.__code__:
+            return False
+        if code.co_filename.startswith(_ASYNCIO_DIR):
+            return True
+        frame = frame.f_back
+    return False
+
+
 def _sigalrm_handler(signum: int, frame: FrameType | None) -> None:  # noqa: ARG001
-    if _registry._in_critical_section:
-        # Deadline expired while the registry is mid-mutation; retry shortly
-        # rather than raising out of registry bookkeeping code.
+    if _registry._in_critical_section or getattr(
+        _registry.defer_alarm, "active", False
+    ):
+        # Deadline expired while the registry is mid-mutation, or while a guarded exec is
+        # arming or unwinding its guards; retry shortly rather than raising out of bookkeeping.
+        if _registry._sigalrm_hold is None and _in_event_loop(frame):
+            # The nearest live deadline is the one whose alarm this is. Only sync execs arm the
+            # heap, so with an async exec's guards on the stack it is an outer sync exec's.
+            nearest = min(
+                (item for item in _registry._sigalrm_heap if not item[2].cancelled),
+                default=None,
+            )
+            if nearest is not None:
+                _registry._sigalrm_hold = (nearest[2], None)
         signal.setitimer(signal.ITIMER_REAL, 1e-3)
         return
+    # An alarm deferred by an async exec's guards (an outer sync exec's, the only kind on that
+    # path) would otherwise re-fire just after their pops: inside `asyncio.run`'s teardown when the
+    # guarded exec was the loop's last work, else wherever the loop runs next. In either case that
+    # is the loop-internals hazard the async guards drop Layer 2 to avoid. Observed (a real
+    # alarm, CPython 3.12.12): it landed in `_close_self_pipe`, and the half-closed loop's `__del__`
+    # raised an unraisable `AttributeError`. So it is held until the loop's frames are off the
+    # stack (Layer 1 still raises it at any agent line run meanwhile). Code that returns while it
+    # is held ends the exec without a raise, as when a deadline expires during the exit. Only an alarm
+    # deferred inside a loop is held: one that merely lands there raises as before, since holding
+    # it would leave a blocking call in a coroutine uninterruptible. Bounded by
+    # `_LOOP_EXIT_HOLD_SECONDS`, so a loop that keeps running cannot hold the outer deadline off;
+    # past it, the raise lands in the loop as before. The hold is for one deadline and `pop` ends
+    # it with that deadline's exec, so neither the next exec's alarm nor an enclosing one's is held.
+    # TODO(#1857): an undeferred alarm landing in `Runner.close` can leave the loop marked running.
+    hold = _registry._sigalrm_hold
+    if hold is not None:
+        # Timed from the end of the deferral, as `_LOOP_EXIT_HOLD_SECONDS` was measured.
+        now = _real_monotonic()
+        held, since = hold
+        if since is None:
+            since = now
+            _registry._sigalrm_hold = (held, since)
+        if now - since < _LOOP_EXIT_HOLD_SECONDS and _in_event_loop(frame):
+            signal.setitimer(signal.ITIMER_REAL, 1e-3)
+            return
+        _registry._sigalrm_hold = None
     entry = _registry.expire_nearest()
     # Re-arm for any remaining deadlines *before* raising, so an exception
     # swallowed by agent code does not also lose the other pending deadlines.
@@ -940,26 +1027,78 @@ def _active_guards(
     release both. Yields the deadline entry (or ``None``) so the caller can latch
     it when its *own* deadline fires. The two guards are independent — a memory
     limit works with ``timeout=None`` and vice versa.
+
+    Every caller must make its ``with`` body a ``try`` whose first statement is
+    ``_registry.defer_alarm.active = False`` and whose ``finally`` starts with
+    ``_registry.defer_alarm.active = True``, both plain stores with no call
+    before them. Omitting the first leaves SIGALRM deferred for the whole body;
+    omitting the second lets a SIGALRM landing as the body exits skip the pops,
+    leaving an expired deadline that kills the thread's next exec.
     """
-    deadline = (
-        _registry.push(timeout, owner, use_sigalrm=use_sigalrm)
-        if timeout is not None
-        else None
-    )
-    mem_cap = (
-        _registry.push_memory(memory_limit_bytes, owner)
-        if memory_limit_bytes is not None
-        else None
-    )
+    # Executive call (user, on #1802): the obligation stays on the caller, stated above and pinned
+    # by the parametrized nested-exec test, rather than `_active_guards` taking the body as a
+    # callable and setting the flag itself. That would put the store in one place, but adds a frame
+    # to every agent traceback the REPL renders.
+    # THE POPS MUST NOT BE SKIPPED, and a SIGALRM raise between the body and them skips them: the
+    # entry stays on the thread's stack, expired, and the next exec -- even one with no timeout --
+    # dies of it at its first agent line, carrying the old owner so its seam calls it foreign and
+    # ends the invoke (jaz-lang/jaz#3). `expire_nearest`'s `timed_out` gate stops only an exec's
+    # *own* deadline from re-raising there. Observed ungated: an outer deadline Layer 1 raised
+    # inside a nested exec left the inner's entry behind within 40 timeouts of a tight loop (CPython
+    # 3.12). Inferred, same window: a deadline that expires as its body returns, or raises
+    # something else, before anything has set `timed_out`.
+    #
+    # So the handler defers while `defer_alarm.active` is set, and the CALLER sets it, in its body's
+    # `finally`, because nothing in here runs early enough: entering `contextlib`'s `__exit__`,
+    # resuming this generator and calling `pop` are each a point where CPython runs pending signal
+    # handlers -- `RESUME`, `JUMP_BACKWARD` and the `CALL` family check the eval breaker, attribute
+    # loads and stores do not (https://github.com/python/cpython/blob/v3.12.0/Python/bytecodes.c#L145,
+    # #L2158, #L2739; v3.13.0 #L175, #L2386, #L3170). A store is therefore the one way to close the
+    # window from its first instruction, and a deferred alarm re-fires after the pops, where an
+    # own entry is cancelled and an outer one lands in the outer exec's body.
+    #
+    # The way in has the same shape. A raise after a push and before the caller's `try` strands
+    # what was pushed, and calls follow each push: `push`'s own after its append, then
+    # `contextlib`'s `__enter__`, which is `return next(self.gen)`
+    # (https://github.com/python/cpython/blob/v3.12.0/Lib/contextlib.py#L137; v3.13.0 #L141), a
+    # `CALL` that runs pending handlers as it returns. So the flag is set here, before the first
+    # push, and the CALLER clears it as its body's first statement. Nothing runs a handler
+    # between: `BEFORE_WITH`, which called `__enter__`, has no eval-breaker check (inferred from
+    # its definition in the same `bytecodes.c` files).
+    #
+    # Left set, the flag would cost an enclosing exec that survives the error its Layer 2, so it is
+    # also cleared when a push raises (a bad timeout, an interrupt; not the alarm, which defers
+    # while it is set) and in a `finally` after the pops. A KeyboardInterrupt landing on entry to
+    # `__exit__`, before that `finally`, still leaves it set until the next guarded exec's body
+    # starts. Accepted: the same landing already strands the entry itself, and Layer 1 still
+    # enforces the enclosing deadline at every agent line.
+    _registry.defer_alarm.active = True
+    try:
+        deadline = (
+            _registry.push(timeout, owner, use_sigalrm=use_sigalrm)
+            if timeout is not None
+            else None
+        )
+        mem_cap = (
+            _registry.push_memory(memory_limit_bytes, owner)
+            if memory_limit_bytes is not None
+            else None
+        )
+    except BaseException:
+        _registry.defer_alarm.active = False
+        raise
     try:
         yield deadline
     finally:
         # Pop in reverse order of push. Memory has no latching/adoption, so its
         # pop is a plain removal.
-        if mem_cap is not None:
-            _registry.pop_memory(mem_cap)
-        if deadline is not None:
-            _registry.pop(deadline)
+        try:
+            if mem_cap is not None:
+                _registry.pop_memory(mem_cap)
+            if deadline is not None:
+                _registry.pop(deadline)
+        finally:
+            _registry.defer_alarm.active = False
 
 
 def guarded_exec(
@@ -1001,6 +1140,8 @@ def guarded_exec(
     owner = owner_id if owner_id is not None else new_owner()
     with _active_guards(timeout, memory_limit_bytes, owner) as deadline:
         try:
+            # Stores, not calls -- see `_active_guards`.
+            _registry.defer_alarm.active = False
             exec(code, globals_dict)
         except REPLTimeoutError as e:
             if deadline is not None and e.owner_id is deadline.owner_id:
@@ -1008,6 +1149,8 @@ def guarded_exec(
                 # this exec spawned are killed too (instead of releasing it).
                 deadline.timed_out = True
             raise
+        finally:
+            _registry.defer_alarm.active = True
 
 
 def guarded_eval(
@@ -1047,6 +1190,8 @@ def guarded_eval(
     owner = owner_id if owner_id is not None else new_owner()
     with _active_guards(timeout, memory_limit_bytes, owner) as deadline:
         try:
+            # Stores, not calls -- see `_active_guards`.
+            _registry.defer_alarm.active = False
             return eval(code, globals_dict)
         except REPLTimeoutError as e:
             if deadline is not None and e.owner_id is deadline.owner_id:
@@ -1054,6 +1199,8 @@ def guarded_eval(
                 # this eval spawned are killed too (instead of releasing it).
                 deadline.timed_out = True
             raise
+        finally:
+            _registry.defer_alarm.active = True
 
 
 async def aexec(code: CodeType, globals_dict: dict[str, object]) -> None:
@@ -1110,19 +1257,31 @@ async def guarded_aexec(
     # Memory cap wraps the whole body so it is active even when timeout is None
     # (no Layer-2/SIGALRM for memory; the LINE callback observes RSS on this and
     # any adopting thread). It composes with the async deadline below.
-    mem_cap = (
-        _registry.push_memory(memory_limit_bytes, owner)
-        if memory_limit_bytes is not None
-        else None
-    )
+    # No SIGALRM of our own, but an outer sync exec's can land on this thread, so the same
+    # deferral as `_active_guards` from the first push to the body and from the body to the last
+    # pop. The handler holds an alarm deferred here until the event loop exits (see
+    # `_sigalrm_handler`).
+    _registry.defer_alarm.active = True
+    try:
+        mem_cap = (
+            _registry.push_memory(memory_limit_bytes, owner)
+            if memory_limit_bytes is not None
+            else None
+        )
+    except BaseException:
+        # Not yet inside the `try` whose `finally` clears it; see `_active_guards`.
+        _registry.defer_alarm.active = False
+        raise
     try:
         if timeout is None:
             # No own deadline; outer deadlines on the thread's stack stay enforced.
+            _registry.defer_alarm.active = False
             await aexec(code, globals_dict)
             return
-        entry = _registry.push(timeout, owner, use_sigalrm=False)
         deadline = asyncio.timeout(timeout)
+        entry = _registry.push(timeout, owner, use_sigalrm=False)
         try:
+            _registry.defer_alarm.active = False
             async with deadline:
                 await aexec(code, globals_dict)
         except TimeoutError:
@@ -1141,10 +1300,16 @@ async def guarded_aexec(
                 entry.timed_out = True
             raise
         finally:
+            # Left set for the outer `finally`, which clears it.
+            _registry.defer_alarm.active = True
             _registry.pop(entry)
     finally:
-        if mem_cap is not None:
-            _registry.pop_memory(mem_cap)
+        _registry.defer_alarm.active = True
+        try:
+            if mem_cap is not None:
+                _registry.pop_memory(mem_cap)
+        finally:
+            _registry.defer_alarm.active = False
 
 
 async def guarded_aeval(
@@ -1158,17 +1323,24 @@ async def guarded_aeval(
     the eval-mode counterpart of ``guarded_aexec`` (same Layer-1 +
     ``asyncio.timeout``, no SIGALRM; memory cap independent of timeout)."""
     owner = owner_id if owner_id is not None else new_owner()
-    mem_cap = (
-        _registry.push_memory(memory_limit_bytes, owner)
-        if memory_limit_bytes is not None
-        else None
-    )
+    _registry.defer_alarm.active = True  # see guarded_aexec
+    try:
+        mem_cap = (
+            _registry.push_memory(memory_limit_bytes, owner)
+            if memory_limit_bytes is not None
+            else None
+        )
+    except BaseException:
+        _registry.defer_alarm.active = False
+        raise
     try:
         if timeout is None:
+            _registry.defer_alarm.active = False
             return await aeval(code, globals_dict)
-        entry = _registry.push(timeout, owner, use_sigalrm=False)
         deadline = asyncio.timeout(timeout)
+        entry = _registry.push(timeout, owner, use_sigalrm=False)
         try:
+            _registry.defer_alarm.active = False
             async with deadline:
                 return await aeval(code, globals_dict)
         except TimeoutError:
@@ -1181,7 +1353,12 @@ async def guarded_aeval(
                 entry.timed_out = True
             raise
         finally:
+            _registry.defer_alarm.active = True
             _registry.pop(entry)
     finally:
-        if mem_cap is not None:
-            _registry.pop_memory(mem_cap)
+        _registry.defer_alarm.active = True
+        try:
+            if mem_cap is not None:
+                _registry.pop_memory(mem_cap)
+        finally:
+            _registry.defer_alarm.active = False

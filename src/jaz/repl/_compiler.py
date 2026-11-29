@@ -1,9 +1,10 @@
 import ast
 import linecache
+import sys
 import types
 import typing
 import warnings
-from collections.abc import Sequence
+from collections.abc import Collection, Mapping, Sequence
 from typing import Literal, cast
 
 from ._cookies import CookieJar
@@ -315,6 +316,244 @@ class ReservedNamesChecker(ast.NodeVisitor):
                 )
 
 
+_NEW_SCOPES = (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda, ast.ClassDef)
+
+
+def _declared_global(body: list[ast.stmt]) -> frozenset[str]:
+    """The names a function or class body declares ``global``, nested scopes excluded."""
+    names: set[str] = set()
+    stack: list[ast.AST] = list(body)
+    while stack:
+        node = stack.pop()
+        if isinstance(node, ast.Global):
+            names.update(node.names)
+        elif not isinstance(node, _NEW_SCOPES):
+            stack.extend(ast.iter_child_nodes(node))
+    return frozenset(names)
+
+
+def module_scope_bindings(tree: ast.AST) -> list[tuple[str, int, bool, str | None]]:
+    """``(name, line, is_del, module)`` for every binding or deletion of a module-level name in
+    ``tree``.
+
+    ``is_del`` is true for a ``del`` of the name and false for every other binding form.
+    ``module`` is the dotted name of the module a plain ``import`` binds the name to (``a`` for
+    ``import a.b``, ``a.b`` for ``import a.b as x``) and ``None`` for every other form.
+
+    Covers every binding form at module scope: assignment, augmented and annotated assignment
+    (with a value), unpacking, ``for`` and ``with ... as`` targets, the walrus (including one
+    inside a comprehension, which binds in the enclosing scope), ``def``/``class``, ``import``,
+    ``except ... as``, ``match`` captures, ``type X = ...`` and ``del``. A binding inside a
+    function, lambda or class body, a parameter, and a comprehension's own target are local and
+    not reported, unless that body declares the name ``global``. Whether the code would reach
+    the statement at run time is not considered.
+    """
+    # `nonlocal` is ignored: it can only name a binding in an enclosing *function*, never the
+    # module's. `from m import *` binds names nothing static can list, so it is not reported.
+    found: list[tuple[str, int, bool, str | None]] = []
+
+    def bind(
+        name: str,
+        node: ast.AST,
+        scope: frozenset[str] | None,
+        is_del: bool = False,
+        module: str | None = None,
+    ) -> None:
+        # `scope` is None at module level, else the names the enclosing body declares `global`.
+        if scope is None or name in scope:
+            found.append((name, getattr(node, "lineno", 0), is_del, module))
+
+    def visit(node: ast.AST, scope: frozenset[str] | None) -> None:
+        match node:
+            case ast.FunctionDef() | ast.AsyncFunctionDef():
+                bind(node.name, node, scope)
+                # Decorators, defaults and annotations are evaluated in the enclosing scope, so a
+                # walrus in one binds there; the parameters and type parameters are not visited.
+                args = node.args
+                annotations = [
+                    a.annotation
+                    for a in (
+                        *args.posonlyargs,
+                        *args.args,
+                        *args.kwonlyargs,
+                        *([args.vararg] if args.vararg else []),
+                        *([args.kwarg] if args.kwarg else []),
+                    )
+                    if a.annotation is not None
+                ]
+                for child in (
+                    *node.decorator_list,
+                    *args.defaults,
+                    *[d for d in args.kw_defaults if d is not None],
+                    *annotations,
+                    *([node.returns] if node.returns else []),
+                ):
+                    visit(child, scope)
+                inner = _declared_global(node.body)
+                for stmt in node.body:
+                    visit(stmt, inner)
+                return
+            case ast.Lambda():
+                for child in (
+                    *node.args.defaults,
+                    *[d for d in node.args.kw_defaults if d is not None],
+                ):
+                    visit(child, scope)
+                # A lambda body cannot declare anything `global`.
+                visit(node.body, frozenset())
+                return
+            case ast.ClassDef():
+                bind(node.name, node, scope)
+                for child in (*node.decorator_list, *node.bases, *node.keywords):
+                    visit(child, scope)
+                inner = _declared_global(node.body)
+                for stmt in node.body:
+                    visit(stmt, inner)
+                return
+            case ast.ListComp() | ast.SetComp() | ast.DictComp() | ast.GeneratorExp():
+                # The `for` targets are the comprehension's own locals; everything else is
+                # visited in the enclosing scope, where a walrus inside it binds.
+                for generator in node.generators:
+                    visit(generator.iter, scope)
+                    for condition in generator.ifs:
+                        visit(condition, scope)
+                for child in (
+                    (node.key, node.value)
+                    if isinstance(node, ast.DictComp)
+                    else (node.elt,)
+                ):
+                    visit(child, scope)
+                return
+            case ast.TypeAlias(name=ast.Name(id=name)):
+                # Its type parameters and value live in an annotation scope of their own.
+                bind(name, node, scope)
+                return
+            case ast.AnnAssign(target=ast.Name(), value=None):
+                # `x: int` alone records an annotation and binds nothing.
+                visit(node.annotation, scope)
+                return
+            case ast.Name(id=name, ctx=ast.Store()):
+                bind(name, node, scope)
+            case ast.Name(id=name, ctx=ast.Del()):
+                bind(name, node, scope, is_del=True)
+            case ast.Import() | ast.ImportFrom():
+                # Per alias, so a parenthesised multi-line import reports the alias's own line.
+                for alias, name in zip(
+                    (a for a in node.names if a.name != "*"),
+                    string_bound_names(node),
+                    strict=True,
+                ):
+                    # `import a.b` binds `a` to the package `a`; `import a.b as x` binds `x` to
+                    # the submodule. What `from m import n` binds is not known statically.
+                    module = None
+                    if isinstance(node, ast.Import):
+                        module = (
+                            alias.name if alias.asname else alias.name.split(".")[0]
+                        )
+                    bind(name, alias, scope, module=module)
+            case _:
+                for name in string_bound_names(node):
+                    bind(name, node, scope)
+        for child in ast.iter_child_nodes(node):
+            visit(child, scope)
+
+    visit(tree, None)
+    return found
+
+
+class InputRebindChecker(ast.NodeVisitor):
+    """Reject code that binds or deletes, at module level, one of ``protected_names``.
+
+    The REPL passes the names of the invoke's inputs that no hook has dropped, so a cell that
+    would reassign or delete one fails as a whole before any of it runs. The binding forms and
+    scoping rules are those of :func:`module_scope_bindings`.
+
+    ``protected_modules`` maps a protected name to the module it holds. An ``import`` that
+    binds the name to that same module is allowed, since it changes nothing: with ``np``
+    holding ``numpy``, ``import numpy as np`` runs and ``import math as np`` is refused.
+    """
+
+    # Why: agents overwrite their own inputs and tools and lose them for the rest of the session.
+    # Observed in eval traces: `guidance = {...}` (then handed on to every later session),
+    # `complete_task = re.compile(...)`, a self-recursive `def find_building_id(name): return
+    # find_building_id(name)["id"]`, module-level `for task in tasks:`. Rejecting the cell is the
+    # user's design; a rejection costs one turn, the clobber costs the rest of the session.
+    #
+    # `SyntaxError` per the policy-refusal rule in `jaz.exceptions`' header: a refusal decided
+    # before the code runs fails the whole block, and CPython's own verdict for a name that cannot
+    # be bound is "SyntaxError: cannot assign to __debug__". It reaches the agent through the same
+    # path as the other compile-time refusals (`PythonREPL._compile_native`).
+    #
+    # Known gaps, by design of a static check: dynamic writes (`globals()["x"] = ...`,
+    # `del globals()["x"]`, `vars()`/`locals()` at top level, `setattr` on the module, `exec`,
+    # `from m import *`) are not seen; the name stays protected against later static code.
+    # In-place mutation (`state["k"] = v`, `prev_history.append(...)`) is a load of the name, not
+    # a binding, and is allowed on purpose: inputs such as a `state` dict exist to be updated.
+    #
+    # Always on, with no configuration flag (the user's call, 2026-11-14): an off switch would be
+    # a hidden per-arm difference between eval arms, and the old behaviour is an older jaz. The
+    # alternative considered was a `protect_inputs` constructor flag on `PythonREPL`, like
+    # `allow_timeout_pragma`. The message offers renaming and inlining as equal fixes rather than
+    # preferring one (the user's call, 2026-11-14).
+
+    #
+    # The same-module import is exempt (the user's call, 2026-11-19, over refusing it and over
+    # binding such a module through a hook instead of as an input): an agent handed a module
+    # writes `import jaz` or `import numpy as np` out of habit, and refusing a statement that
+    # leaves the input as it is cost a turn for nothing. Decided when the code is compiled, like
+    # the rest of this check: a cell that replaces the `sys.modules` entry and then imports it
+    # rebinds the input, one more of the dynamic writes above.
+
+    def __init__(
+        self,
+        protected_names: Collection[str],
+        protected_modules: Mapping[str, types.ModuleType] | None = None,
+    ) -> None:
+        self._protected = frozenset(protected_names)
+        self._modules = dict(protected_modules or {})
+
+    def visit(self, node: ast.AST) -> None:
+        if not self._protected:
+            return
+        lines: dict[str, set[int]] = {}
+        only_del = True
+        for name, line, is_del, module in module_scope_bindings(node):
+            # Compared by identity with what the import would bind, not by `__name__`:
+            # `os.path` is registered under that name and calls itself `posixpath`.
+            held = self._modules.get(name)
+            if (
+                module is not None
+                and held is not None
+                and sys.modules.get(module) is held
+            ):
+                continue
+            if name in self._protected:
+                lines.setdefault(name, set()).add(line)
+                only_del = only_del and is_del
+        if not lines:
+            return
+        listed = ", ".join(
+            f"`{name}` (line{'s' if len(found) > 1 else ''} {', '.join(map(str, sorted(found)))})"
+            for name, found in sorted(lines.items(), key=lambda item: min(item[1]))
+        )
+        first = min(lines, key=lambda name: min(lines[name]))
+        kind = (
+            "is an input or scoped variable"
+            if len(lines) == 1
+            else "are inputs or scoped variables"
+        )
+        advice = (
+            "Leave it in place and simply stop using it."
+            if only_del
+            else f"Bind the value to a new name (e.g. `{first}_2 = ...`), or use the "
+            "expression directly where it is needed."
+        )
+        raise SyntaxError(
+            f"{listed} {kind} of this session and cannot be reassigned or deleted, so none of "
+            f"this code ran. {advice}"
+        )
+
+
 class ImportPolicyChecker(ast.NodeVisitor):
     """Reject imports of root modules not in the ``allowed_imports`` allow-list.
 
@@ -438,6 +677,8 @@ def secure_compile(
     allowed_write_attributes: Sequence[str] | None = None,
     cookie_jar: CookieJar | None = None,
     tree: ast.AST | None = None,
+    protected_names: Collection[str] = (),
+    protected_modules: Mapping[str, types.ModuleType] | None = None,
 ):
     """Compile validated REPL source to a code object.
 
@@ -463,6 +704,11 @@ def secure_compile(
     ``allowed_write_attributes`` policies binding contexts (``obj.x = ...``, ``del obj.x``)
     separately from reads; ``None`` (the default) applies ``allowed_attributes`` to both, so a
     caller that does not care about the distinction sees no change.
+
+    ``protected_names`` are names the code may not bind or delete at module level, and
+    ``protected_modules`` maps each of them that holds a module to it, so that importing that
+    module under the same name stays legal (see :class:`InputRebindChecker`). A violation raises
+    ``SyntaxError``. Both are empty by default.
     """
     # The async path compiles through here too (#567): the flag only changes what the compiler
     # accepts, and the same policy-validated AST is compiled either way.
@@ -497,6 +743,7 @@ def secure_compile(
     policies.append(
         AllowedAttributesChecker(allowed_attributes, allowed_write_attributes)
     )
+    policies.append(InputRebindChecker(protected_names, protected_modules))
     # The native-return/raise sentinels are no longer protected from a bare `except:` by a compile
     # *ban* (the old RejectBareExceptChecker / reject_bare_except). Instead the REPL's
     # _ExceptGuardTransformer makes bare `except:` safe and force-guards the finish sentinel, using

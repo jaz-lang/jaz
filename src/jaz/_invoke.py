@@ -23,6 +23,7 @@ from ._subinvoke import Subinvoke, get_subinvoke
 # guard below, which names a t-string prompt as such; on <3.14 it is that module's dummy
 # stand-in, against which `isinstance` is simply always False (no t-string can exist there).
 from ._templates import Template, normalize_inputs
+from ._thread import Thread
 from .exceptions import (
     HookActivationError,
     KeyEditDeniedError,
@@ -513,6 +514,7 @@ def _invoke(
     config_override: ConfigOverride | None = None,
     parent_scope: dict[str, object] | None = None,
     inputs: dict[str, object],
+    thread: Thread | None = None,
 ) -> object:
     """Same as public ``invoke`` but with the prehook specified explicitly.
 
@@ -520,6 +522,9 @@ def _invoke(
     ``ReturnType(...)`` hook that dispatches on its own (prompt + type check), so ``agent`` /
     the REPL know nothing about it and this returns whatever the agent RETURNed as an untyped
     ``object``. The public ``invoke``'s typed overloads provide the static ``-> ReturnT``.
+
+    With a ``thread``, the invoke continues that thread's REPL session and conversation
+    instead of starting its own (:class:`~jaz._thread.Thread`).
     """
     # Lower any t-string INPUT VALUES into text + sibling bindings (#538): after `task`
     # became an ordinary input, a t-string is passed as an input value rather than a
@@ -569,6 +574,7 @@ def _invoke(
                 parent_repl_iteration=s.parent_repl_iteration,
                 inputs=s.inputs,
                 scope=s.scope,
+                thread=thread,
             )
     finally:
         _reset_current_prehook(_prehook_token)
@@ -581,6 +587,7 @@ async def _ainvoke(
     config_override: ConfigOverride | None = None,
     parent_scope: dict[str, object] | None = None,
     inputs: dict[str, object],
+    thread: Thread | None = None,
 ) -> object:
     """Async version of ``_invoke`` (see it: the return type is a ``ReturnType`` hook)."""
     # See `_invoke`: lower any t-string input values into text + sibling bindings (#538).
@@ -620,6 +627,7 @@ async def _ainvoke(
                 parent_repl_iteration=s.parent_repl_iteration,
                 inputs=s.inputs,
                 scope=s.scope,
+                thread=thread,
             )
     finally:
         _reset_current_prehook(_prehook_token)
@@ -881,6 +889,29 @@ def invoke(
         # and can never collide with this internal plumbing parameter.
         parent_scope=None,
         inputs=inputs,
+    )
+
+
+def _thread_invoke(
+    thread: Thread,
+    /,
+    *local_config_hooks: Hook | ConfigOverride,
+    **inputs: object,
+) -> object:
+    """:func:`invoke`, continuing ``thread`` (:class:`~jaz._thread.Thread`): the first call
+    opens the thread's REPL session and conversation, and each later one continues them."""
+    # Not a parameter of `invoke`, whose keywords all belong to `**inputs`, and private with
+    # the thread itself (#1916). The four steps are `invoke`'s own; keep the two in step.
+    config_override, local_hooks = _extract_config_override(local_config_hooks)
+    hooks = _resolve_invoke_hooks(local_hooks)
+    prehook = get_active_prehook() or Prehook(repl_depth=1)
+    return _invoke(
+        local_hooks=hooks,
+        prehook=prehook,
+        config_override=config_override,
+        parent_scope=None,
+        inputs=inputs,
+        thread=thread,
     )
 
 

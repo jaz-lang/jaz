@@ -11,10 +11,14 @@ from __future__ import annotations
 import enum
 import functools
 import inspect
+import logging
+import os
+import pkgutil
+import reprlib
 import sys
 import types
 import typing
-from collections.abc import Callable
+from collections.abc import Callable, Iterable, Mapping
 
 # PEP 649 (3.14+). Before that, annotations are a plain dict in the class namespace and
 # this module does not exist. A `version_info` guard rather than try/except, so a type
@@ -25,6 +29,7 @@ if sys.version_info >= (3, 14):
 else:
     annotationlib = None  # type: ignore[assignment]
 
+logger = logging.getLogger(__name__)
 
 # `render_value` is private; there is no "default" left for it to be the default OF. It used
 # to be `default_desc`, the half of the experimental description system that nothing in-tree
@@ -34,8 +39,7 @@ else:
 #
 # What went with it, accepted: a value can no longer read differently in a prompt than in a
 # REPL, since `__str__` now serves both, and `__str__` takes no arguments, so rendered text
-# cannot be phrased against the kwarg the value is bound under. `_console.ConversationHistory`
-# was the one in-tree object that used both.
+# cannot be phrased against the kwarg the value is bound under.
 #
 # The rule is public behaviour even though the name is not: the agent-facing `invoke`
 # docstring states it to every sub-agent author (`_subinvoke.py` has the exact, deliberately
@@ -46,9 +50,10 @@ def render_value(value: object, bound_name: str | None = None) -> str:
     """Render ``value`` as the text an agent's prompt shows for it.
 
     A ``str`` for most values, with three exceptions: a class or a module renders as its
-    docstring and public members (for a module, ``__all__`` when it declares one); any other
-    callable (a function, a method, or an object with ``__call__``) as its signature and
-    docstring, which for an object with ``__call__`` is followed by ``__call__``'s own
+    docstring and public members (for a module, ``__all__`` when it declares one, and for a
+    package also the names of its submodules not yet imported, which it does not import);
+    any other callable (a function, a method, or an object with ``__call__``) as its
+    signature and docstring, which for an object with ``__call__`` is followed by ``__call__``'s own
     docstring when it has a different one, and then by its public members; and an object
     that renders itself *neither* through ``__str__`` nor through ``__repr__`` as its class
     docstring and public attributes.
@@ -58,8 +63,18 @@ def render_value(value: object, bound_name: str | None = None) -> str:
     full. Members inherited from a base class are listed by name, grouped under the base that
     defines them, and functions a module imports from another package by name, grouped under
     the module they come from; ``help()`` on one gives the rest. A class listed as a member
-    renders as its signature and the first paragraph of its docstring. A member marked
-    deprecated with PEP 702's ``@deprecated`` is not listed.
+    renders as its signature and the first paragraph of its docstring. A classmethod,
+    staticmethod or property is tagged as one, and a property without a setter as
+    ``read-only`` unless its type overrides ``__set__``. A property wrapped in a classmethod
+    is read on the class before Python 3.13 and renders untagged, with its getter's
+    annotated return type; from 3.13, where reading it gives a method that cannot be called,
+    it is tagged ``classmethod`` and shows no signature. A
+    member marked deprecated with PEP 702's ``@deprecated`` is not listed. Members are
+    classified from what the class defines, not by attribute lookup, so when a class's or an
+    instance's type (for a class, its metaclass) defines ``__getattribute__`` in Python, a line
+    above the members says a member may not be what the class defines; a class that defines
+    one for its instances gets a line saying the same of an instance's members. A module gets
+    no such line.
 
     A class or callable is described as above even when it defines ``__str__``. A value meant
     to be read through its ``__str__`` should therefore not define ``__call__``.
@@ -69,7 +84,15 @@ def render_value(value: object, bound_name: str | None = None) -> str:
     type that defines ``__repr__`` — a ``DataFrame``, a ``Series`` — into the member walk;
     see :func:`_has_own_rendering`.
 
-    Nothing here is truncated. Bounding what reaches the prompt is the caller's job and the
+    A member whose value is a builtin scalar (``int``, ``float``, ``bool``, ``str``, ``bytes``,
+    ``None``), or a builtin ``list``, ``tuple``, ``dict``, ``set`` or ``frozenset`` of at most
+    1000 of them, shows that value. A long one is abbreviated (a string or ``bytes`` to about
+    100 characters, an ``int`` to 40 digits, a list or tuple to 20 items, a dict to 10, a set
+    to 6) and marked ``(abbreviated; <length>)``, giving the whole value's length: a
+    container's item count, even when only an item was cut. Any other member value, including
+    an ``int`` of more than 4300 digits, shows its type.
+
+    Nothing else here is truncated. Bounding what reaches the prompt is the caller's job and the
     caller already has the knob — ``max_invoke_input_length`` on the protocol — so a second
     ceiling inside the renderer would be one this function picked, unconfigurable, silently
     overriding a caller who deliberately raised theirs.
@@ -180,7 +203,8 @@ def _format_module(name: str | None, mod: types.ModuleType) -> str:
     The public members are ``__all__`` when the module declares one, since that is the
     author's own statement of its public surface, and otherwise every name it assigns or
     annotates without a leading underscore. A nested module renders as one line, not walked
-    into. On Python 3.14, reading the module's annotations evaluates them.
+    into. A package also names its submodules that are not yet imported, on one line,
+    without importing them. On Python 3.14, reading the module's annotations evaluates them.
     """
     # Rendered like a class, by executive call (user, 2026-10-04): a module is a namespace of
     # things to call, which is what the class walk describes. It used to render only its
@@ -208,7 +232,12 @@ def _format_module(name: str | None, mod: types.ModuleType) -> str:
     else:
         # Annotated but unassigned names too (`count: int`), as the class walk lists them.
         names = sorted(n for n in {*own, *annotations} if not n.startswith("_"))
-    lines = _head_block(head, _get_doc(mod), "  ", bool(names))
+    # Every public one, `__all__` or not, as `help()` lists a package's contents: `__all__`
+    # says what a star import binds, and `import pkg.sub` works for any submodule.
+    submodules = [
+        n for n in _unimported_submodules(own) if not n.startswith("_") or n in names
+    ]
+    lines = _head_block(head, _get_doc(mod), "  ", bool(names) or bool(submodules))
     # `vars()`, as for everything else here; a module may have deleted its `__name__` or set it
     # to `None`, and then nothing can be told apart from it, so every member is its own.
     mod_name = own.get("__name__")
@@ -235,9 +264,15 @@ def _format_module(name: str | None, mod: types.ModuleType) -> str:
                 or origin == "__main__"
                 or origin.split(".")[0] == package
             ):
-                lines.append(_render_member(mod, n, annotations))
+                lines.append(_member_line(mod, n, annotations))
             else:
                 imported.setdefault(origin, []).append(n)
+        elif n in submodules:
+            # Declared in `__all__` and not yet imported: listed with the other submodules,
+            # ahead of the `__getattr__` branch, since a lazy package's `__getattr__` for it is
+            # typically that import. TODO(#1876): one that supplies something else under a
+            # submodule's name is misnamed as the submodule.
+            continue
         elif "__getattr__" in own:
             # Declared in `__all__`, supplied by the module's PEP 562 `__getattr__` on first
             # access. Not fired: that is typically an import. (A module built with
@@ -252,7 +287,98 @@ def _format_module(name: str | None, mod: types.ModuleType) -> str:
         _named_group(f"imported from `{origin}`", group)
         for origin, group in imported.items()
     )
+    if submodules:
+        lines.append(_named_group("submodules (not yet imported)", submodules))
     return "\n".join(lines)
+
+
+def _unimported_submodules(own: dict[str, object]) -> list[str]:
+    """The names of a package's submodules that are not bound on it, without importing any."""
+    # `pkgutil.iter_modules` over the package's `__path__`, as `help()` lists PACKAGE CONTENTS
+    # (https://github.com/python/cpython/blob/v3.12.12/Lib/pydoc.py#L1310-L1321). It lists
+    # the directories through the import system's finders and imports nothing (observed: no
+    # `xml.*` module is in `sys.modules` after it on `xml`, CPython 3.12.12; a test pins it).
+    # The filter drops every name already bound on the package, which is an imported
+    # submodule (rendered as a member) or an attribute that shadows a submodule's name
+    # (`a = 3` beside `a.py`), which then gets no submodule line. An unreadable `__path__`
+    # costs the line, not the description.
+    path = own.get("__path__")
+    if path is None:
+        return []
+    try:
+        found = {info.name for info in pkgutil.iter_modules(path)}  # type: ignore[arg-type]
+        found |= _namespace_subpackages(path)  # type: ignore[arg-type]
+    except Exception:  # noqa: BLE001 — a custom `__path__` or path hook is user code
+        return []
+    return sorted(n for n in found if n not in own)
+
+
+def _namespace_subpackages(path: Iterable[object]) -> set[str]:
+    """Directories on ``path`` without ``__init__`` that hold a module file."""
+    # `iter_modules` skips a directory without `__init__`
+    # (https://github.com/python/cpython/blob/v3.12.12/Lib/pkgutil.py#L151-L164), though
+    # `import pkg.ns` imports it as a PEP 420 namespace subpackage (observed: CPython 3.12.12),
+    # so `help()` has the same gap. Every such directory imports, so "holds a module file" is
+    # what keeps resource directories (`botocore/data`, `huggingface_hub/templates`) off the
+    # line while `litellm/types` is on it (observed in this repo's venv on 2026-10-25 with
+    # botocore 1.43.111, huggingface_hub 1.4.1 and litellm 1.105.0; which directories hold
+    # one can change between releases). A filesystem read only, and a non-`str` entry (a zip
+    # importer's path) is skipped; a directory that cannot be listed is skipped, as
+    # `iter_modules` skips one.
+    found: set[str] = set()
+    for entry in path:
+        if not isinstance(entry, str):
+            continue
+        for name, child in _subdirectories(entry):
+            if _holds_module_file(child):
+                found.add(name)
+    return found
+
+
+# How many directories `_holds_module_file` lists per candidate before it answers no. A
+# module file at any depth counts, so a namespace subpackage holding only subpackages
+# (`outer/inner/x.py`) is listed, but a resource tree holds none and would be read whole on
+# every render: `botocore/data` is 907 directories (observed, botocore 1.43.111). 16 covers a
+# namespace chain 16 levels deep, or a few levels with a handful of code-free siblings,
+# while keeping a resource directory to 16 listings and stopping a symlink loop. Known
+# limitation: a module file reached only after 16 directories is not found.
+_NAMESPACE_SCAN_BUDGET = 16
+
+
+def _holds_module_file(directory: str) -> bool:
+    """Whether ``directory`` or one below it holds a module file, within the scan budget."""
+    # Breadth-first and sorted, so the answer does not depend on the filesystem's listing
+    # order. Only identifier-named directories are descended into, since no other can be
+    # on an import path; a module file is one whose module name is an identifier, which
+    # keeps `__pycache__` out (`x.cpython-312.pyc` is named `x.cpython-312`).
+    queue = [directory]
+    for _ in range(_NAMESPACE_SCAN_BUDGET):
+        if not queue:
+            return False
+        current = queue.pop(0)
+        names = sorted(_listdir(current))
+        if any((m := inspect.getmodulename(n)) and m.isidentifier() for n in names):
+            return True
+        queue.extend(child for _, child in _subdirectories(current, names))
+    return False
+
+
+def _subdirectories(
+    directory: str, names: list[str] | None = None
+) -> list[tuple[str, str]]:
+    """The identifier-named subdirectories of ``directory``, as ``(name, path)`` pairs."""
+    if names is None:
+        names = sorted(_listdir(directory))
+    pairs = [(n, os.path.join(directory, n)) for n in names if n.isidentifier()]
+    return [(n, child) for n, child in pairs if os.path.isdir(child)]
+
+
+def _listdir(path: str) -> list[str]:
+    """``os.listdir``, empty for a path that is not a readable directory."""
+    try:
+        return os.listdir(path)
+    except OSError:
+        return []
 
 
 def _defined_in(value: object) -> str | None:
@@ -261,13 +387,15 @@ def _defined_in(value: object) -> str | None:
     # origin, so it stays on its own line. A `partial` comes from where the function it
     # wraps does (`attrs.frozen` is a `partial` of `attr._next_gen.define`), not from
     # `functools` -- which from 3.14, where `isroutine` is true for one, it would otherwise
-    # read as. By plain attribute: a routine has no hook to fire. Not `getattr_static`, which
-    # returns `function.__module__`'s descriptor rather than its value.
-    while isinstance(value, functools.partial):
-        value = value.func
+    # read as. By attribute, not `getattr_static`, which returns `function.__module__`'s
+    # descriptor rather than its value; guarded, because `isroutine` answers through
+    # `__class__`, which any object can claim, and then the read reaches its `__getattr__`.
+    # The `partial` test is by `type()` for the same reason.
+    while issubclass(type(value), functools.partial):
+        value = typing.cast("functools.partial[object]", value).func
     if not inspect.isroutine(value):
         return None
-    origin = getattr(value, "__module__", None)
+    origin, _ = _safe_getattr(value, "__module__")
     return origin if isinstance(origin, str) else None
 
 
@@ -322,11 +450,10 @@ def _safe_getattr(obj: object, name: str) -> tuple[object, bool]:
     members still render — whereas a failed `str()` leaves no description at all. Local
     degradation is worth hiding; total failure is not.
 
-    The guard covers reading the value and nothing else. Other user code the walk touches —
-    a raising `__doc__` property, a metaclass `__doc__` that kills the head line before any
-    member renders, a `__signature__` raising something `_get_signature` does not catch —
-    still propagates raw. That is pre-existing, not a property of this asymmetry, and is why
-    the sentence above says "cannot be read" rather than "fails".
+    The guard covers reading the value and nothing else. Other user code a member's line
+    touches -- a raising `__doc__` property, an object lying about its `__class__` -- is
+    contained by `_member_line`, at the same cost of one line. What the head line touches,
+    such as a metaclass `__doc__` that raises, still propagates raw.
     """
     try:
         return getattr(obj, name), True
@@ -352,10 +479,36 @@ def _safe_getattr(obj: object, name: str) -> tuple[object, bool]:
 #
 # Those are not quite the only places user code runs. Rendering a signature calls `repr()` on
 # every default — unavoidable, since `a=0` cannot be shown without it — and formats every
-# annotation. What the walk guarantees is narrower than "nothing of yours runs", and worth
+# annotation, and a class whose `__signature__` is computed when read has it read once (see
+# `_static_signature`). What the walk guarantees is narrower than "nothing of yours runs", and worth
 # stating exactly: **nothing runs merely to decide what KIND a member is**, and nothing that
 # does run can take the description down. Classification is entirely static; `_render_signature`
 # contains the repr hazard by eliding the defaults it cannot read.
+#
+# WHY STATIC, and not `getattr` under a try/except. A try/except contains only a getter that
+# raises. It does nothing for one that succeeds at a cost: a query or an API call, a
+# `functools.cached_property` that computes and stores its result on the instance the user
+# passed (https://github.com/python/cpython/blob/v3.12.12/Lib/functools.py#L998-L1000), a
+# `Mock` that adds a child for each name read (observed: `getattr(Mock(), "x")` adds `x` to
+# `_mock_children` on 3.12.12), a getter that blocks. Rendering runs because a value was
+# passed, not because anyone asked for that work, and before the agent can react. A read
+# value would not classify the member anyway: a property's type and docstring come from its
+# getter without calling it.
+#
+# What static gives up: it reads what the class DEFINES, and a user hook can make a lookup
+# return something else. On most hooks the walk shows less rather than guess -- an overridden
+# `__get__` renders unbound or as `(...)`, a `__doc__` it cannot read as `(unreadable)`.
+# `__getattr__` runs only when the normal lookup fails
+# (https://docs.python.org/3.12/reference/datamodel.html#object.__getattr__), so a listed
+# member is what a caller gets unless reading it raises `AttributeError`; the names it serves
+# are just not listed. The hook that would make the walk lie is a Python-written
+# `__getattribute__`, which runs for every name, defined or not
+# (https://docs.python.org/3.12/reference/datamodel.html#object.__getattribute__);
+# `_lookup_override_notes` says so in a class's or an instance's render, though not in a
+# module's, which `_format_module` renders without `_walk_members`. Static still wins the
+# trade: dynamic lookup fails on ordinary library code (the pandas accessor above), before the
+# agent can act, while static fails only on a hook the user wrote, and the agent meets the
+# difference when it uses the member.
 
 # Kinds whose `__get__` is C or stdlib, so binding one cannot execute anything of the user's.
 # Spelled as exact types on purpose: `inspect.ismethoddescriptor` is duck-typed ("has
@@ -470,8 +623,8 @@ def _bound_signature(sig: inspect.Signature) -> inspect.Signature | None:
     return sig.replace(parameters=params[1:])
 
 
-def _drop_first_param(sig: inspect.Signature) -> str:
-    bound = _bound_signature(sig)
+def _drop_first_param(sig: inspect.Signature | None) -> str:
+    bound = None if sig is None else _bound_signature(sig)
     return _UNKNOWN_SIGNATURE if bound is None else _render_signature(bound)
 
 
@@ -506,18 +659,25 @@ def _metaclass_call(cls: type) -> types.FunctionType | None:
     return call if inspect.isfunction(call) else None
 
 
-def _ctor_dunders(cls: type) -> tuple[types.FunctionType | None, ...]:
-    """``__init__`` then ``__new__``, unwrapped, keeping only Python functions."""
+def _ctor_dunders(cls: type) -> tuple[types.FunctionType | None, ...] | None:
+    """``__init__`` then ``__new__``, unwrapped, keeping only Python functions.
+
+    ``None`` if either is a wrapper whose ``__get__`` is overridden, or is set to ``None``: the
+    call runs that code, or raises, so the other dunder does not say what the constructor takes.
+    """
     out: list[types.FunctionType | None] = []
     for dunder in ("__init__", "__new__"):
-        fn = inspect.getattr_static(cls, dunder, None)
-        fn = fn.__func__ if isinstance(fn, (staticmethod, classmethod)) else fn
+        # Never absent on a class: both are found through `object` at worst.
+        fn = _unwrapped_method(inspect.getattr_static(cls, dunder, None))
+        if fn is None:
+            return None
         out.append(fn if inspect.isfunction(fn) else None)
     return tuple(out)
 
 
 def _static_signature(value: object) -> str:
-    """``value``'s call signature, obtained without running the user's code.
+    """``value``'s call signature, obtained without running the user's code -- except a
+    class's ``__signature__`` that is computed when read, which is read once.
 
     `inspect.signature` on anything that is not a routine reads a handful of dunders off the
     object (`__signature__`, `__wrapped__`, `__call__` and friends), so on a proxy or a mock
@@ -531,7 +691,7 @@ def _static_signature(value: object) -> str:
         return _get_signature(value)
     if isinstance(value, type):
         # A class's constructor, NOT `inspect.signature(cls)` — that one fires the metaclass
-        # `__getattr__` for `__signature__` and `_partialmethod`.
+        # `__getattr__` for `__signature__` and `_partialmethod` (`__partialmethod__` on 3.14).
         #
         # A declared `__signature__` first, same as the non-class ladder below: a class that
         # states its own call signature is stating the constructor, and the `__init__` read
@@ -539,6 +699,38 @@ def _static_signature(value: object) -> str:
         own_sig = inspect.getattr_static(value, "__signature__", None)
         if isinstance(own_sig, inspect.Signature):
             return _render_signature(own_sig)
+        # A `__signature__` stored as something else, a descriptor that builds one, is read once
+        # and used if the read returns a `Signature`. The one attribute read on a class that runs
+        # its code: executive call (user, 2026-11-28, widened from `ReturnType`'s description to
+        # all rendering on 2026-11-29). Pydantic stores `__signature__` as a `LazyClassAttribute`
+        # (observed on pydantic 2.12.5), so the static read alone renders `(...)` and hides every
+        # field. The only other kind observed is an enum's: a `classmethod` before Python 3.14,
+        # whose read is no `Signature`, and on 3.14 a property on `EnumType` whose read is
+        # `(*values)`, which the varargs rule below sends on to the constructor rung (observed:
+        # the top-level classes of 300 installed packages on Python 3.12.9, 3,274 classes, 318
+        # pydantic models and 85 enums; and `Color(value)` on 3.12, 3.13 and 3.14.3). Rejected:
+        # `inspect.signature(cls)`, which also fires a metaclass `__getattr__` for
+        # `_partialmethod` (`__partialmethod__` on 3.14); and listing annotated fields
+        # statically, which shows no defaults, so an optional field reads as required. The read
+        # still goes through a metaclass `__getattribute__`, and one that hangs is not contained.
+        if own_sig is not None:
+            try:
+                computed = value.__signature__
+            except Exception:  # noqa: BLE001 — the class's own code; the ladder below still works
+                computed = None
+            # A signature of only `*args`/`**kwargs` describes nothing, as the constructor rung
+            # below rules: on Python 3.14 an enum's metaclass computes `(*values)` here, where
+            # its constructor takes one `value` (observed on 3.14.3).
+            if isinstance(computed, inspect.Signature):
+                params = list(computed.parameters.values())
+                if not (
+                    params
+                    and all(p.kind in (p.VAR_POSITIONAL, p.VAR_KEYWORD) for p in params)
+                ):
+                    # `-> None` is `__init__`'s annotation, not the constructor's (as below).
+                    return _render_signature(
+                        computed.replace(return_annotation=inspect.Signature.empty)
+                    )
         # `Cls(...)` runs `type(Cls).__call__`, so a metaclass that defines one IS the
         # constructor and `__init__` is only whatever it chooses to delegate to. Read it
         # first — otherwise the header advertises `Client()` for a class whose real call is
@@ -547,15 +739,17 @@ def _static_signature(value: object) -> str:
         # `isfunction` is the whole discriminator: every class has a `__call__` through its
         # metatype, but on a plain class that is `type`'s C slot wrapper, and on `EnumMeta`
         # it is C too. Only a metaclass written in Python reaches this.
-        for source in (_metaclass_call(value), *_ctor_dunders(value)):
+        dunders = _ctor_dunders(value)
+        for source in (_metaclass_call(value), *(dunders or ())):
             if source is None:
                 continue
             # `-> None` is `__init__`'s annotation, not the constructor's: calling the class
             # returns an instance. Showing it would tell the agent the call has no useful
             # result.
-            sig = inspect.signature(source).replace(
-                return_annotation=inspect.Signature.empty
-            )
+            read = _read_signature(source)
+            if read is None:
+                return _UNKNOWN_SIGNATURE
+            sig = read.replace(return_annotation=inspect.Signature.empty)
             # Through `self`, or the metaclass's `cls`, as a method binds it. A source with
             # nowhere to put the receiver makes construction raise, so the class has no
             # constructor to show. Unknown, not the next source: that would advertise a call
@@ -601,16 +795,19 @@ def _static_signature(value: object) -> str:
     # function; unwrapped here as `_call_doc` unwraps it, or the header claimed `()` beside a
     # docstring describing the real parameters. A staticmethod receives no receiver, so it
     # keeps every parameter; a classmethod's `cls` is bound, so it drops one like `self`.
-    if isinstance(call, staticmethod) and inspect.isfunction(call.__func__):
-        return _render_signature(inspect.signature(call.__func__))
-    if isinstance(call, classmethod) and inspect.isfunction(call.__func__):
-        return _drop_first_param(inspect.signature(call.__func__))
-    if isinstance(call, (staticmethod, classmethod)):
-        # Around something other than a Python function (`staticmethod(len)`, a `partial`):
-        # unknown. `()` would claim it takes no arguments -- the class branch's reasoning.
+    wrapper = _c_method_wrapper(call)
+    func = _unwrapped_method(call)
+    if wrapper is staticmethod and inspect.isfunction(func):
+        return _get_signature(func)
+    if wrapper is classmethod and inspect.isfunction(func):
+        return _drop_first_param(_read_signature(func))
+    if issubclass(type(call), (staticmethod, classmethod)):
+        # Around something other than a Python function (`staticmethod(len)`, a `partial`),
+        # or with its own `__get__`: unknown. `()` would claim it takes no arguments -- the
+        # class branch's reasoning.
         return _UNKNOWN_SIGNATURE
     if inspect.isfunction(call):
-        return _drop_first_param(inspect.signature(call))
+        return _drop_first_param(_read_signature(call))
     # A C-level `__call__` (`np.sqrt`, `operator.itemgetter(1)`): unknown, as for a class
     # above, not `()`, which would tell the agent it takes no arguments.
     return _UNKNOWN_SIGNATURE
@@ -694,8 +891,7 @@ def _call_doc(value: object) -> str | None:
     # A `staticmethod` or `classmethod` around a Python function is still Python-written.
     # Any other object assigned as `__call__` (a callable instance, a non-`wraps` decorator's
     # result) is skipped: its `__doc__` describes that object, not the call.
-    if isinstance(call, (staticmethod, classmethod)):
-        call = call.__func__
+    call = _unwrapped_method(call)
     if not inspect.isfunction(call):
         return None
     doc = inspect.cleandoc(call.__doc__ or "")
@@ -716,16 +912,28 @@ def _is_async_callable(value: object) -> bool:
         return _is_async_callable(value.func)
     if inspect.isroutine(value):
         return inspect.iscoroutinefunction(value)
-    call = inspect.getattr_static(type(value), "__call__", None)
-    if isinstance(call, (staticmethod, classmethod)):
-        call = call.__func__
+    call = _unwrapped_method(inspect.getattr_static(type(value), "__call__", None))
     return inspect.isfunction(call) and inspect.iscoroutinefunction(call)
 
 
-def _callable_member_line(attr_name: str, value: object) -> str:
+def _callable_member_line(attr_name: str, value: object, kind: str = "") -> str:
     prefix = "async " if _is_async_callable(value) else ""
     doc = _indent_continuation(_callable_doc(value), "    ")
-    return f"  - `{prefix}{attr_name}{_static_signature(value)}`: {doc}"
+    tag = f" [{kind}]" if kind else ""
+    return f"  - `{prefix}{attr_name}{_static_signature(value)}`{tag}: {doc}"
+
+
+def _method_kind(raw: object) -> str:
+    """``classmethod`` or ``staticmethod`` for a raw class-dict object that is one, else ``""``."""
+    # By `type()`, as the binding decision beside it is made: `isinstance` answers through
+    # `__class__`. A C-level classmethod (`dict.fromkeys`, `datetime.now`) is a
+    # `ClassMethodDescriptorType`, not a `classmethod`; a C staticmethod (`str.maketrans`) is a
+    # real `staticmethod`.
+    if issubclass(type(raw), (classmethod, types.ClassMethodDescriptorType)):
+        return "classmethod"
+    if issubclass(type(raw), staticmethod):
+        return "staticmethod"
+    return ""
 
 
 def _value_member_line(attr_name: str, value: object) -> str:
@@ -742,22 +950,137 @@ def _value_member_line(attr_name: str, value: object) -> str:
         return f"  - `{attr_name}` = {shown}"
     if isinstance(value, type):
         # Tagged `[class]`, matching BOTH conventions already in this rendering: the header
-        # of a class input is `` `Env()` [class] ``, and a non-callable member already carries
-        # its type in brackets (`` `retries` [int] ``). Untagged, a class member was the one
-        # thing with a type that did not say so — and on an instance input it was
-        # indistinguishable from a method, since both render as name + signature + docstring.
-        # Calling either is the same keystroke; what differs is that one hands back an
-        # instance, which is what the agent needs to know before deciding to call it.
+        # of a class input is `` `Env()` [class] ``, and a non-callable member not shown by
+        # value carries its type in brackets (`` `client` [Session] ``). Untagged, a class
+        # member was the one thing with a type that did not say so — and on an instance input
+        # it was indistinguishable from a method, since both render as name + signature +
+        # docstring. Calling either is the same keystroke; what differs is that one hands back
+        # an instance, which is what the agent needs to know before deciding to call it.
         doc = _first_paragraph(_get_doc(value))
         return f"  - `{attr_name}{_static_signature(value)}` {_class_tag(value)}: {doc}"
-    if inspect.isroutine(value) or _defines_call(type(value)):
+    if (inspect.isroutine(value) and callable(value)) or _defines_call(type(value)):
+        # `isroutine` accepts any object whose type has `__get__` and no `__set__`
+        # (https://github.com/python/cpython/blob/v3.12.12/Lib/inspect.py#L537-L543 and
+        # https://github.com/python/cpython/blob/v3.12.12/Lib/inspect.py#L328),
+        # and some are not callable: a stored `cached_property` or `classmethod` object would
+        # render `x(...)` for a member whose call raises `TypeError`.
         return _callable_member_line(attr_name, value)
     if isinstance(value, types.ModuleType):
         return f"  - `{attr_name}` [module]: {_first_paragraph(_get_doc(value))}"
     if not _has_own_rendering(value) or isinstance(value, types.SimpleNamespace):
         doc = _first_paragraph(_get_doc(type(value)))
         return f"  - `{attr_name}` [{type(value).__name__}]: {doc}"
+    literal = _literal_text(value)
+    if literal is not None:
+        return f"  - `{attr_name}` = {literal}"
     return f"  - `{attr_name}` [{type(value).__name__}]"
+
+
+_SCALAR_TYPES = (int, float, bool, str, bytes, type(None))
+_CONTAINER_TYPES = (list, tuple, dict, set, frozenset)
+
+
+# Cut out of an abbreviated value in place of `...`, then put back: no builtin scalar's `repr`
+# contains a NUL, since `repr` escapes a `str`'s non-printable characters
+# (https://docs.python.org/3.12/library/stdtypes.html#str.isprintable) and a `bytes` value's
+# (observed on 3.12.12: `repr(b"\0")` is `b'\x00'`), so finding it says the value was cut.
+# Every cut `reprlib` makes inserts `fillvalue` and works out what fits assuming three
+# characters, as `...` is, so the marker changes nothing else
+# (https://github.com/python/cpython/blob/v3.12.12/Lib/reprlib.py#L115-L200; observed the
+# same on 3.13.12 and 3.14.3).
+_CUT = "\0\0\0"
+
+# One past the largest int shown, which has the default `sys.get_int_max_str_digits()`
+# digits: fixed, so neither the cost nor the output depends on that process-wide setting,
+# which user code can lift. With it lifted, `repr` of a 2M-digit int took 0.9 s per render
+# (observed on 3.12.12 and 3.13.12). Comparing against it is cheap because an int longer than
+# it differs in size. https://docs.python.org/3.12/library/sys.html#sys.int_info
+_INT_CAP = 10**sys.int_info.default_max_str_digits
+
+
+class _LiteralRepr(reprlib.Repr):
+    # `Repr` has no `repr_bytes`, so `bytes` would fall to `repr_instance`, which runs
+    # `builtins.repr` on the whole value before truncating (observed: 0.6 s for 100 MB);
+    # `repr_str` slices first, and slicing and `repr` work on `bytes` the same way:
+    # https://github.com/python/cpython/blob/v3.12.12/Lib/reprlib.py#L72-L80
+    # https://github.com/python/cpython/blob/v3.12.12/Lib/reprlib.py#L173-L201
+    repr_bytes = reprlib.Repr.repr_str
+
+    def repr_int(self, x: int, level: int) -> str:
+        # 3.13 catches the `ValueError` of an int past the digit limit and returns its own
+        # placeholder instead, which would show a value jaz cannot print; letting it raise, as
+        # 3.12 does, keeps the type tag on every version:
+        # https://github.com/python/cpython/blob/v3.13.12/Lib/reprlib.py#L183-L199
+        # https://github.com/python/cpython/blob/v3.12.12/Lib/reprlib.py#L182-L188
+        # The cap still leaves `repr` to raise below it, for a limit set lower.
+        if abs(x) >= _INT_CAP:
+            raise ValueError("int too long to show")
+        s = repr(x)
+        if len(s) > self.maxlong:
+            i = max(0, (self.maxlong - 3) // 2)
+            j = max(0, self.maxlong - 3 - i)
+            s = s[:i] + self.fillvalue + s[len(s) - j :]
+        return s
+
+
+# The bounds pydoc's `TextRepr` sets, borrowed rather than invented; `help()` itself then
+# cuts a data member's whole line at 70 columns, so it shows less than this:
+# https://github.com/python/cpython/blob/v3.12.12/Lib/pydoc.py#L1197-L1203
+# https://github.com/python/cpython/blob/v3.12.12/Lib/pydoc.py#L1625-L1632
+_LITERAL_REPR = _LiteralRepr(
+    maxlist=20, maxtuple=20, maxdict=10, maxstring=100, maxother=100, fillvalue=_CUT
+)
+
+# A longer container keeps its type tag: checking its elements, and `reprlib`'s sort of a
+# dict's or set's keys, cost time in its length on every prompt build (observed: a 2M-element
+# set of str took 1.5 s). The figure is an implementation choice, not decided by the user.
+_MAX_LITERAL_ITEMS = 1000
+
+
+def _literal_text(value: object) -> str | None:
+    """A bounded ``repr`` of a builtin scalar or a short builtin container of them, else ``None``.
+
+    An abbreviated one says so, and how long the whole value is.
+    """
+    # Exact types, not `isinstance`: a subclass may define its own `__repr__`, and showing
+    # the value must not run it. Every element is checked the same way, not only the ones
+    # shown, because `reprlib` sorts all of a dict's or set's keys, and sorting runs a key's
+    # comparison methods:
+    # https://github.com/python/cpython/blob/v3.12.12/Lib/reprlib.py#L204-L211
+    # A container of containers keeps its type tag (implementation choice, not decided by the
+    # user): checking nesting needs a guard against a container that holds itself.
+    #
+    # The mark is there because `= 'a...z'` is itself a valid literal, so an abbreviated value
+    # read as the value an agent could copy; so did a string that really holds `...`.
+    if type(value) in _CONTAINER_TYPES:
+        if len(value) > _MAX_LITERAL_ITEMS:  # type: ignore[arg-type]
+            return None
+        items = (
+            [*value.keys(), *value.values()]  # type: ignore[union-attr]
+            if type(value) is dict
+            else value
+        )
+        if not all(type(item) in _SCALAR_TYPES for item in items):  # type: ignore[union-attr]
+            return None
+    elif type(value) not in _SCALAR_TYPES:
+        return None
+    try:
+        text = _LITERAL_REPR.repr(value)
+    except ValueError:
+        # An int past `sys.get_int_max_str_digits()` refuses `repr`:
+        # https://docs.python.org/3.12/library/stdtypes.html#int-max-str-digits
+        return None
+    if _CUT not in text:
+        return text
+    if type(value) is int:
+        size = f"{len(repr(abs(value)))} digits"  # type: ignore[arg-type]
+    else:
+        # The whole value's length, even when only an item was cut: the cut item shows its own
+        # `...` (implementation choice, not decided by the user).
+        n = len(value)  # type: ignore[arg-type]
+        unit = {str: "character", bytes: "byte"}.get(type(value), "item")
+        size = f"{n} {unit}{'' if n == 1 else 's'}"
+    return f"{text.replace(_CUT, '...')} (abbreviated; {size})"
 
 
 def _annotated_type_name(annotation: object) -> str:
@@ -777,13 +1100,108 @@ def _annotated_type_name(annotation: object) -> str:
         return str(annotation)
 
 
+def _member_line(obj: object, attr_name: str, annotations: dict[str, object]) -> str:
+    """`_render_member`, costing one ``(unreadable)`` line when rendering the member raises."""
+    # The member walks' rule, the one `_safe_getattr` states for a value: a member that cannot
+    # be read costs its line, not the description. `_render_member` classifies statically, but
+    # `isinstance` and the `inspect` predicates answer through `__class__`, which any object can
+    # claim; one claiming `property` is classified as a property and then read as one (`fget`,
+    # through its `__getattr__`). Contained here, once, rather than by `type()` checks at each
+    # predicate, since every one of them is open to the same claim. The choice to bind a member
+    # is the exception, checked by `type()` in `_render_member`, because a liar's own `__get__`
+    # runs there without raising. Logged at debug, because the catch also turns a bug in jaz's
+    # own classification of an honest member into a quiet `(unreadable)`.
+    try:
+        return _render_member(obj, attr_name, annotations)
+    except Exception as e:  # noqa: BLE001 — arbitrary user code; one member is not the description
+        logger.debug(
+            "Rendering member %r raised %s; rendered as unreadable",
+            attr_name,
+            type(e).__name__,
+            exc_info=True,
+        )
+        return f"  - `{attr_name}` (unreadable)"
+
+
+def _static_own_doc(value: object) -> str | None:
+    """``value``'s docstring, cleaned, or None; read without running user code.
+
+    A ``property``'s or ``cached_property``'s own; anything else's own, or its type's.
+    """
+    # A `property`'s sits in a C member slot
+    # (https://github.com/python/cpython/blob/v3.12.12/Objects/descrobject.c#L1515-L1521),
+    # which `getattr_static` returns as the slot descriptor and reading runs no Python; a
+    # `cached_property` keeps it in its instance dict
+    # (https://github.com/python/cpython/blob/v3.12.12/Lib/functools.py#L971). Exact type
+    # for the plain read: a subclass's `__doc__` may be user code.
+    doc = (
+        value.__doc__
+        if type(value) is property
+        else inspect.getattr_static(value, "__doc__", None)
+    )
+    return inspect.cleandoc(doc) if isinstance(doc, str) and doc.strip() else None
+
+
+def _stored_value_line(attr_name: str, value: object) -> str:
+    """A member whose lookup hands back ``value`` itself, unbound and uninvoked."""
+    if type(value) in (property, functools.cached_property):
+        # The value line would read the TYPE's docstring ("Property attribute."); this
+        # object's own is the getter's.
+        own = _static_own_doc(value)
+        doc = (
+            _indent_continuation(_first_paragraph(own), "    ")
+            if own
+            else _NO_DESCRIPTION
+        )
+        return f"  - `{attr_name}` [{type(value).__name__}]: {doc}"
+    return _value_member_line(attr_name, value)
+
+
+def _c_method_wrapper(raw: object) -> type | None:
+    """``staticmethod`` or ``classmethod`` if ``raw`` is one whose ``__get__`` is the C one."""
+    # A subclass overriding `__get__` decides for itself what the lookup returns, so it is not
+    # one: binding it would run that override. Read by `type()` and `getattr_static`, which
+    # run nothing.
+    for kind in (staticmethod, classmethod):
+        if issubclass(type(raw), kind) and (
+            inspect.getattr_static(type(raw), "__get__") is kind.__dict__["__get__"]
+        ):
+            return kind
+    return None
+
+
+def _wrapped_func(raw: object) -> object:
+    """The ``__func__`` of a ``staticmethod`` or ``classmethod``, read from its C slot."""
+    # Through the base's member descriptor, not `raw.__func__`: a subclass may shadow
+    # `__func__` with a property, which attribute access would run.
+    kind = staticmethod if issubclass(type(raw), staticmethod) else classmethod
+    return kind.__dict__["__func__"].__get__(raw)
+
+
+def _unwrapped_method(raw: object) -> object | None:
+    """``raw`` with a ``staticmethod``/``classmethod`` wrapper taken off; ``raw`` if it has none.
+
+    ``None`` for a wrapper whose ``__get__`` is overridden, since that code decides what the
+    lookup returns.
+    """
+    # That holds for the dunders Python calls implicitly too. Observed on 3.12.12, 3.13.12 and
+    # 3.14.3: a `staticmethod` or `classmethod` subclass with its own `__get__`, as `__call__`,
+    # `__new__` or `__init__`, runs that `__get__` when called.
+    if _c_method_wrapper(raw):
+        return _wrapped_func(raw)
+    if issubclass(type(raw), (staticmethod, classmethod)):
+        return None
+    return raw
+
+
 def _render_member(
     obj: object, attr_name: str, annotations: dict[str, object] | None = None
 ) -> str:
     """One member line, classified without invoking anything the user wrote."""
     annotations = annotations or {}
     is_class = isinstance(obj, type)
-    own = () if is_class else getattr(obj, "__dict__", ())
+    # TODO(#1881): this `getattr` runs a user-defined `__dict__` or `__getattribute__`.
+    own: Mapping[str, object] = {} if is_class else getattr(obj, "__dict__", {})
 
     try:
         raw = inspect.getattr_static(obj, attr_name)
@@ -796,6 +1214,43 @@ def _render_member(
             return f"  - `{attr_name}` [{_annotated_type_name(annotations[attr_name])}]"
         return f"  - `{attr_name}` (unreadable)"
 
+    try:
+        stored = attr_name in own and own[attr_name] is raw
+    except Exception:  # noqa: BLE001 — `__dict__` can be user-defined and return any mapping
+        stored = False
+    if stored:
+        # The instance's (or module's) own dict won the lookup: `getattr_static` applies
+        # Python's order, in which a data descriptor ON THE CLASS beats the instance dict
+        # (https://docs.python.org/3.12/howto/descriptor.html#invocation-from-an-instance), so
+        # a class-level descriptor reaches here only if the identical object is also stored
+        # in the instance dict. What does reach here is a stored VALUE, read by
+        # identity rather than by name so a shadowed entry is not mistaken for the winner.
+        # It is checked before the descriptor branches below because those are for class-body
+        # definitions: a data descriptor or a property stored as a value is not invoked by
+        # Python's lookup either, and renders with its type tag like any other value. Nor is
+        # it bound: `self.handler = some_function` would otherwise render `handler(q)`,
+        # implying `obj.handler(5)` works when it raises for want of `self`.
+        return _stored_value_line(attr_name, raw)
+
+    chained = False
+    while (
+        sys.version_info < (3, 13)
+        and _c_method_wrapper(raw) is classmethod
+        and type(_wrapped_func(raw)) is not types.FunctionType
+        and not issubclass(type(_wrapped_func(raw)), _BINDABLE_C_KINDS)
+        and hasattr(type(_wrapped_func(raw)), "__get__")
+    ):
+        # Before 3.13 a classmethod passes its `__get__` on to any descriptor it wraps, so
+        # binding it as the classmethod branch below does calls the wrapped `__get__`: a
+        # property's getter, or a user-defined `__get__`. Rendered statically as the descriptor
+        # it wraps instead. A function or C method descriptor is left to bind, since its
+        # `__get__` runs no user code. A loop, because the wrapped object may be a classmethod.
+        # https://docs.python.org/3.13/library/functions.html#classmethod ("Deprecated since
+        # version 3.11, removed in version 3.13: Class methods can no longer wrap other
+        # descriptors such as property()").
+        raw = _wrapped_func(raw)
+        chained = True
+
     if isinstance(raw, (property, functools.cached_property)):
         getter = raw.fget if isinstance(raw, property) else raw.func
         if getter is None:
@@ -807,13 +1262,37 @@ def _render_member(
         suffix = (
             "" if ret is inspect.Signature.empty else f" [{_annotated_type_name(ret)}]"
         )
-        own_doc = inspect.getattr_static(raw, "__doc__", None)
-        doc_text = (
-            inspect.cleandoc(own_doc)
-            if isinstance(own_doc, str) and own_doc.strip()
-            else _static_doc(getter)
-        )
+        own_doc = _static_own_doc(raw)
+        if own_doc:
+            doc_text = own_doc
+        elif chained:
+            # Not `_static_doc(getter)`: `inspect.getdoc`'s fallback does `getattr(cls, name)`
+            # on the class the getter's `__qualname__` names, which for a class property is the
+            # chained lookup that evaluates the getter
+            # (https://github.com/python/cpython/blob/v3.12.12/Lib/inspect.py#L823-L825).
+            # A function's `__doc__` is a C slot.
+            getter_doc = (
+                getter.__doc__
+                if type(getter) is types.FunctionType
+                else inspect.getattr_static(getter, "__doc__", None)
+            )
+            doc_text = (
+                inspect.cleandoc(getter_doc)
+                if isinstance(getter_doc, str) and getter_doc.strip()
+                else _NO_DESCRIPTION
+            )
+        else:
+            doc_text = _static_doc(getter)
         doc = _indent_continuation(doc_text, "    ")
+        # A property says so, and whether assigning to it raises; a `cached_property` is not
+        # tagged, since it is assignable and reads like a stored value after its first read. Nor
+        # is a property chained under a classmethod: it is read off the class, where its `fset`
+        # is never called.
+        # A subclass overriding `__set__` decides for itself whether assignment raises, so its
+        # `fset` says nothing and it is tagged without `read-only`.
+        if isinstance(raw, property) and not chained:
+            read_only = raw.fset is None and type(raw).__set__ is property.__set__
+            suffix += " [property, read-only]" if read_only else " [property]"
         return f"  - `{attr_name}`{suffix}: {doc}"
 
     if inspect.isdatadescriptor(raw):
@@ -840,6 +1319,9 @@ def _render_member(
                 value, ok = _safe_getattr(obj, attr_name)
                 if ok:
                     doc = f": {descriptor_doc}" if descriptor_doc else ""
+                    literal = _literal_text(value)
+                    if literal is not None:
+                        return f"  - `{attr_name}` = {literal}{doc}"
                     return f"  - `{attr_name}` [{type(value).__name__}]{doc}"
                 return f"  - `{attr_name}` (unreadable)"
         doc = f": {descriptor_doc}" if descriptor_doc else ""
@@ -847,23 +1329,17 @@ def _render_member(
             return f"  - `{attr_name}` [{_annotated_type_name(annotations[attr_name])}]{doc}"
         return f"  - `{attr_name}`{doc}"
 
-    if attr_name in own:
-        # Checked AFTER the descriptor branches, because that is Python's own order: a data
-        # descriptor beats the instance dict, and `getattr_static` has already applied that
-        # — so reaching here means the instance dict really does win. It is a stored VALUE,
-        # not a class-body definition, so it is not bound: `self.handler = some_function`
-        # would otherwise render `handler(q)`, implying `obj.handler(5)` works when it
-        # raises for want of `self`.
-        return _value_member_line(attr_name, raw)
-
+    # By `type()`, not `isinstance` or `inspect.isfunction`, which answer through `__class__`:
+    # an object claiming `types.FunctionType` would be bound here, and its own `__get__` would
+    # run without raising, which the containment in `_member_line` does not catch.
     bindable = (
-        inspect.isfunction(raw)
-        or isinstance(raw, _BINDABLE_C_KINDS)
+        type(raw) is types.FunctionType
+        or issubclass(type(raw), _BINDABLE_C_KINDS)
         or (
-            isinstance(raw, (staticmethod, classmethod))
-            and inspect.isfunction(raw.__func__)
+            _c_method_wrapper(raw) is not None
+            and type(_wrapped_func(raw)) is types.FunctionType
         )
-        or isinstance(raw, functools.partialmethod)
+        or issubclass(type(raw), functools.partialmethod)
     )
     if bindable:
         # `__get__(None, cls)` on a class input, not `__get__(cls, type(cls))`: the latter
@@ -872,14 +1348,15 @@ def _render_member(
         # Called explicitly rather than through `getattr`, which would route via
         # `type(obj).__getattribute__` and so run a user-defined one.
         descriptor_get = typing.cast(
-            "Callable[[object, object | None, type | None], object]", type(raw).__get__
+            "Callable[[object, object | None, type | None], object]",
+            typing.cast(typing.Any, type(raw)).__get__,
         )
         bound = (
             descriptor_get(raw, None, obj)
             if is_class
             else descriptor_get(raw, obj, type(obj))
         )
-        return _callable_member_line(attr_name, bound)
+        return _callable_member_line(attr_name, bound, _method_kind(raw))
 
     if isinstance(raw, functools.singledispatchmethod):
         # Bound like a method, but `__get__` returns an `update_wrapper`-ed closure whose
@@ -889,17 +1366,69 @@ def _render_member(
         # Read the underlying function directly and drop the receiver by hand instead.
         func = raw.func
         doc = _indent_continuation(_static_doc(func), "    ")
-        sig = inspect.signature(func)
-        rendered = _drop_first_param(sig) if not is_class else _render_signature(sig)
-        return f"  - `{attr_name}{rendered}`: {doc}"
+        # The stdlib's documented pattern wraps a classmethod or staticmethod in it
+        # (https://docs.python.org/3.12/library/functools.html#functools.singledispatchmethod).
+        # Neither takes the instance, so the walk does not decide what is dropped: a
+        # staticmethod keeps every parameter, and a classmethod loses its `cls` on both.
+        kind = _method_kind(func)
+        wrapper = _c_method_wrapper(func)
+        if wrapper is staticmethod:
+            rendered = _get_signature(func)
+        elif wrapper is classmethod:
+            rendered = _drop_first_param(_read_signature(_wrapped_func(func)))  # type: ignore[arg-type]
+        elif is_class:
+            rendered = _get_signature(func)
+        else:
+            rendered = _drop_first_param(_read_signature(func))
+        tag = f" [{kind}]" if kind else ""
+        return f"  - `{attr_name}{rendered}`{tag}: {doc}"
 
-    if isinstance(raw, (staticmethod, classmethod)):
+    wrapper = _c_method_wrapper(raw)
+    wrapped = _wrapped_func(raw) if wrapper else None
+    innermost = wrapped
+    while _c_method_wrapper(innermost) is staticmethod:
+        # A staticmethod object is itself callable, and calls what it wraps.
+        innermost = _wrapped_func(innermost)
+    if wrapper and not callable(innermost):
+        # `callable` reads the type's call slot and runs nothing
+        # (https://github.com/python/cpython/blob/v3.12.12/Objects/object.c#L1715-L1720).
+        # A staticmethod hands back `__func__` itself, so the member IS the wrapped object; a
+        # classmethod binds it into a method
+        # (https://docs.python.org/3.13/howto/descriptor.html#static-methods,
+        # https://docs.python.org/3.13/howto/descriptor.html#class-methods), whose call then
+        # raises `TypeError` (observed: `C.x()` for `x = classmethod(5)` on 3.12.12, 3.13.12
+        # and 3.14.3). From 3.13 that includes a wrapped property or other descriptor, which
+        # 3.13 stopped chaining
+        # (https://docs.python.org/3.13/library/functions.html#classmethod). Either way a
+        # `name(...)` line would advertise a call that cannot work.
+        if wrapper is staticmethod:
+            if _c_method_wrapper(wrapped):
+                return f"  - `{attr_name}` [{type(wrapped).__name__}]"
+            return _stored_value_line(attr_name, wrapped)
+        wrapped_doc = _static_own_doc(wrapped)
+        doc = (
+            _indent_continuation(_first_paragraph(wrapped_doc), "    ")
+            if wrapped_doc
+            else _NO_DESCRIPTION
+        )
+        # Tagged `[classmethod]`, by executive call (user, 2026-10-28): the same tag a stored
+        # `classmethod` object gets, and the missing signature already says it is not called.
+        # It beat `[classmethod, not callable]` and `[classmethod of property]`, which are
+        # clearer, because the case is low-stakes: realistically only `@classmethod @property`
+        # code from 3.9-3.12 run on 3.13+, where the member is broken for every caller anyway.
+        # Accepted cost: `staticmethod(classmethod(5))`, a real `classmethod` object, renders
+        # the same.
+        return f"  - `{attr_name}` [classmethod]: {doc}"
+
+    if wrapper:
         # `__func__` is not a Python function — `staticmethod(len)`, a `partial`, a callable
-        # object. `__get__` is still C, so binding is safe, and the result carries whatever
-        # signature and docstring the wrapped callable has; the alternative is a bare
-        # `[staticmethod]` with both thrown away.
+        # object. `__get__` is the C one (`_c_method_wrapper`), so binding is safe, and the
+        # result carries whatever signature and docstring the wrapped callable has; the
+        # alternative is a bare `[staticmethod]` with both thrown away.
         return _callable_member_line(
-            attr_name, raw.__get__(None, obj if is_class else type(obj))
+            attr_name,
+            typing.cast(typing.Any, raw).__get__(None, obj if is_class else type(obj)),
+            _method_kind(raw),
         )
 
     if isinstance(raw, functools.partial):
@@ -981,6 +1510,7 @@ def _walk_members(obj: object, cls: type) -> list[str]:
     # described: a base from a framework absent from the model's training data is as unknown as
     # the subclass, whether a base is well known cannot be decided here, and a name is what the
     # agent needs to look the member up with `help()` in its REPL.
+    # TODO(#1937): the default REPL has no `help()` and refuses `__doc__`, so that lookup fails.
     #
     # Names, over a summary per member, was measured three ways before deciding, on 13 surveyed
     # objects and FLE's six pydantic models: summaries (signature and first sentence) totalled
@@ -1017,7 +1547,7 @@ def _walk_members(obj: object, cls: type) -> list[str]:
             or base is cls
             or (obj is not cls and inspect.ismemberdescriptor(vars(base).get(n)))
         ):
-            lines.append(_render_member(obj, n, annotations))
+            lines.append(_member_line(obj, n, annotations))
         else:
             inherited.setdefault(base, []).append(n)
     for base in cls.__mro__:
@@ -1025,7 +1555,7 @@ def _walk_members(obj: object, cls: type) -> list[str]:
             lines.append(
                 _named_group(f"inherited from `{_qualified(base)}`", inherited[base])
             )
-    return lines
+    return [*_lookup_override_notes(obj), *lines] if lines else lines
 
 
 def _is_deprecated(raw: object) -> bool:
@@ -1103,6 +1633,75 @@ def _named_group(label: str, names: list[str]) -> str:
     return f"  - {label}: " + ", ".join(names)
 
 
+def _lookup_override_notes(obj: object) -> list[str]:
+    """The lines saying a lookup on ``obj``, or on an instance of the class ``obj``, is written
+    in Python; empty if neither is."""
+    # A note, by executive call (user, 2026-10-31): the members still render as the class
+    # defines them, under one line saying a lookup may return something else. It beat
+    # rendering every callable member's signature as `(...)`, the show-less form an overridden
+    # `__get__` gets, because an override usually delegates for most names (logging, access
+    # checks; inferred, not surveyed), so that form would cost every method its signature to
+    # qualify the few the override changes.
+    #
+    # The lookup that decides `obj.name` is `type(obj)`'s: the class's for an instance, the
+    # metaclass's for a class. A class ALSO gets a line for its own `__getattribute__`, which
+    # decides what its instances' lookups return: a class handed to an agent is usually built
+    # and its methods called on the instance (`_format_class`), so its member list describes
+    # instance lookups too. Implementation choice, not decided by the user (asked to weigh the
+    # trade-off and pick, 2026-10-31): it beat noting only the metaclass, which left the class
+    # render silent about the lookups the agent would actually make, at the cost of a second
+    # line when both are overridden.
+    #
+    # Every read goes through `type`'s own descriptors, as `_qualified` does: `isinstance`
+    # would ask `obj.__class__`, and `vars()` or `.__name__` a metaclass, through the very
+    # hook being detected.
+    notes: list[str] = []
+    lookup = type(obj)
+    definer = _getattribute_definer(lookup)
+    if definer is not None:
+        owner = f"`{type.__dict__['__name__'].__get__(definer)}`"
+        if issubclass(lookup, type):
+            owner = (
+                f"Its metaclass {owner}"
+                if definer is lookup
+                else f"Its metaclass's base {owner}"
+            )
+        notes.append(
+            f"  {owner} overrides `__getattribute__`: a member may not be what the class defines."
+        )
+    if issubclass(lookup, type):
+        definer = _getattribute_definer(obj)  # type: ignore[arg-type]  # `obj` is a class
+        if definer is not None:
+            notes.append(
+                f"  `{type.__dict__['__name__'].__get__(definer)}` overrides `__getattribute__`:"
+                " a member of an instance may not be what the class defines."
+            )
+    return notes
+
+
+def _getattribute_definer(cls: type) -> type | None:
+    """The class in ``cls``'s MRO whose Python-written ``__getattribute__`` its instances use,
+    or None if theirs is C."""
+    # `object`'s, `type`'s and a C type's own are slot wrappers, and so is what a Python type
+    # that defines none inherits (observed on 3.12.12 and 3.14.3 for `object`, `type`, `super`
+    # and `ModuleType`, and for `EnumType`, which inherits `type`'s), trusted here as the walk
+    # trusts C elsewhere.
+    #
+    # Walks the MRO itself rather than asking `inspect.getattr_static`, which reads each
+    # base's `__dict__` attribute and so, on a class, runs its metaclass's `__getattribute__`
+    # (observed on 3.12.12, 3.13.12 and 3.14.3: `getattr_static` on such a class records a
+    # `__dict__` read).
+    for k in type.__dict__["__mro__"].__get__(cls):
+        own = type.__dict__["__dict__"].__get__(k)
+        if "__getattribute__" in own:
+            hook = own["__getattribute__"]
+            # `type()`, not `isinstance`, which reads `hook.__class__` and so runs the hook's own
+            # class's `__getattribute__`; equivalent here, as `wrapper_descriptor` cannot be
+            # subclassed (observed on 3.12.12, 3.13.12 and 3.14.3: "not an acceptable base type").
+            return None if type(hook) is types.WrapperDescriptorType else k
+    return None
+
+
 def _format_class(name: str | None, cls: type) -> str:
     # A class always has `__name__`, so the fallback is total here — unlike `_format_object`,
     # where an unnamed value has nothing of its own to fall back to.
@@ -1119,6 +1718,162 @@ def _format_class(name: str | None, cls: type) -> str:
     lines: list[str] = _head_block(head, _get_doc(cls), "  ", bool(members))
     lines.extend(members)
     return "\n".join(lines)
+
+
+def render_constructors(name: str, cls: type) -> str:
+    """Render ``cls``, bound under ``name``, as only the ways to build one.
+
+    The header and docstring a class input renders with, followed by an enum's members, then the
+    class's alternative constructors -- its own and inherited ones, other than ``object``'s --
+    each as the member walk renders a class's own member, with its whole docstring. An
+    alternative constructor is a public classmethod or staticmethod whose return annotation
+    names the class itself or ``Self`` (or, for ``def make(cls: type[T]) -> T``, the type its
+    first parameter names), or a public classmethod with no return annotation. No other member
+    is listed, and one marked deprecated with PEP 702's ``@deprecated`` is left out. A member
+    whose rendering raises costs one ``(unreadable)`` line, as in the member walk.
+    """
+    # Why `ReturnType` renders a class this way, with the measurements: the executive-call
+    # comment on `ReturnType.on_invoke_send`. Bounding input rendering in general is #1601.
+    #
+    # The class docstring is kept whole, not cut to a paragraph: a library class often
+    # documents its constructor's parameters there (observed: `pd.DataFrame`'s docstring holds
+    # its Parameters section, `data`, `index`, `columns`, ...), and for a caller's own class it
+    # is the documentation the agent has for filling one in.
+    #
+    # An enum's members are listed because they ARE how you get one: `Color.RED`, not
+    # `Color(1)`, which needs the values the walk would otherwise hide.
+    #
+    # Which methods count as constructors is an executive call (user, 2026-11-29): the return
+    # annotation decides when there is one, and an unannotated classmethod is kept because
+    # there is no telling. Observed on Python 3.14.3 with pandas 3.1.1 and pydantic 2.12.5:
+    # `pd.DataFrame`'s classmethods are annotated `-> DataFrame`; `datetime.date`'s,
+    # `decimal.Decimal`'s and `dict`'s are C-level, with none, and `pathlib.Path`'s are
+    # unannotated, so all of those stay; a pydantic model keeps `model_validate` and
+    # `model_construct` (`-> Self`) and drops `model_json_schema`, `model_rebuild` and
+    # `model_parametrized_name`, which build no instance. Rejected: every public classmethod,
+    # which kept those three; and a classmethod's or staticmethod's name only, which loses the
+    # signatures of real constructors. An unannotated staticmethod is left out: unlike a
+    # classmethod, nothing about it suggests it builds the class. Not found: a factory outside
+    # the class, such as `pd.read_csv`.
+    #
+    # The class itself, not its bases (executive call, user, 2026-11-29): a base names what a
+    # helper returns, not that it builds this class, and a builtin base made `-> str` on
+    # `class Status(str, Enum)` and `-> dict` on a `dict` subclass count. Rejected: every base
+    # but `builtins`' and `typing`'s, which still lets a pydantic model's `-> BaseModel` helper
+    # through. The cost is a factory inherited from a base and annotated with the base's name
+    # (`-> "Base"`), which is left out; written `-> Self`, or unannotated, it is kept.
+    head = f"`{name}{_static_signature(cls)}` {_class_tag(cls)}"
+    # `_member_line`, the member walk's own renderer, for every line: it reads members
+    # statically, so a metaclass `__getattribute__` does not run, and contains a member that
+    # raises to one `(unreadable)` line.
+    members = (
+        [_member_line(cls, n, {}) for n in cls.__members__]
+        if isinstance(cls, enum.EnumMeta)
+        else []
+    )
+    members += _alternative_constructor_lines(cls)
+    lines = _head_block(head, _get_doc(cls), "  ", bool(members))
+    lines.extend(members)
+    return "\n".join(lines)
+
+
+def _alternative_constructor_lines(cls: type) -> list[str]:
+    """One line per alternative constructor of ``cls`` (see `render_constructors`), in MRO order."""
+    lines: list[str] = []
+    seen: set[str] = set()
+    names = {"Self", cls.__name__}
+    for base in cls.__mro__:
+        if base is object:
+            continue
+        # The raw class dict, as the member walk classifies members: through `getattr` a
+        # classmethod is a bound method, indistinguishable from an instance method's.
+        for attr_name, raw in vars(base).items():
+            if attr_name.startswith("_") or attr_name in seen:
+                continue
+            # Settled at the first base that defines the name, whatever it is there: a
+            # subclass's instance method shadows a base's classmethod of the same name.
+            seen.add(attr_name)
+            kind = _method_kind(raw)
+            if not kind or _is_deprecated(raw):
+                continue
+            # The exact stdlib wrappers only: a subclass may answer `__func__` with its own code.
+            func = raw.__func__ if type(raw) in (classmethod, staticmethod) else None
+            returns_cls = _returns_one_of(func, names) if func is not None else None
+            if returns_cls is False or (returns_cls is None and kind == "staticmethod"):
+                continue
+            # Whole (executive call, user, 2026-11-29): the agent cannot look up what is cut
+            # (observed: `help(len)` raises `NameError` in a default `PythonREPL`).
+            lines.append(_member_line(cls, attr_name, {}))
+    return lines
+
+
+def _returns_one_of(func: object, names: set[str]) -> bool | None:
+    """Whether ``func``'s return annotation names one of ``names``; ``None`` if it has none.
+
+    Read as text, so an annotation names a type by its last dotted part (``pd.DataFrame`` and
+    ``"DataFrame"`` both name ``DataFrame``). An optional one (``Self | None``,
+    ``Optional[Self]``) names what it would be without ``None``; any other union, or a generic,
+    names none. A return annotation that is the type its first parameter is annotated
+    ``type[...]`` with also counts, for the TypeVar spelling of ``Self``. An annotation that
+    cannot be read counts as none.
+    """
+    # Contained as `_member_line` contains a member's line: rendering an annotation may run its
+    # `__repr__`, which is user code, and one bad annotation must not cost the description.
+    try:
+        annotations = _function_annotations(func)
+        if "return" not in annotations:
+            return None
+        returned = _without_none(_annotation_text(annotations["return"]))
+        if returned.rsplit(".", 1)[-1] in names:
+            return True
+        first = getattr(getattr(func, "__code__", None), "co_varnames", ())[:1]
+        receiver = _annotation_text(annotations.get(first[0])) if first else ""
+        return receiver.replace("typing.", "") in (
+            f"type[{returned}]",
+            f"Type[{returned}]",
+        )
+    except Exception:  # noqa: BLE001 — an annotation's repr is user code
+        logger.debug("Reading %r's return annotation raised", func, exc_info=True)
+        return None
+
+
+def _without_none(text: str) -> str:
+    """``text`` without ``typing.`` prefixes and, for an optional type, without its ``None``."""
+    text = text.replace("typing.", "").strip()
+    if text.startswith("Optional[") and text.endswith("]"):
+        return text[len("Optional[") : -1].strip()
+    arms = [arm.strip() for arm in text.split("|")]
+    rest = [arm for arm in arms if arm != "None"]
+    return rest[0] if len(arms) == 2 and len(rest) == 1 else text
+
+
+def _function_annotations(func: object) -> dict[str, object]:
+    """``func``'s annotations as `_own_annotations` reads a class's, or ``{}`` if unreadable."""
+    if annotationlib is not None:
+        try:
+            return dict(
+                annotationlib.get_annotations(
+                    func, format=annotationlib.Format.FORWARDREF
+                )
+            )
+        except Exception:  # noqa: BLE001 — an annotation expression is user code
+            return {}
+    own = getattr(func, "__annotations__", None) if inspect.isfunction(func) else None
+    return own if isinstance(own, dict) else {}
+
+
+def _annotation_text(annotation: object) -> str:
+    """An annotation as the text its author wrote, unquoted, for comparing names."""
+    if annotation is None:
+        return ""
+    if isinstance(annotation, typing.ForwardRef):
+        annotation = annotation.__forward_arg__
+    if isinstance(annotation, str):
+        return annotation.strip().strip("'\"")
+    if isinstance(annotation, (type, typing.TypeVar)):
+        return annotation.__name__
+    # `~` is how a TypeVar prints inside a generic (`type[~T]`), not part of what was written.
+    return _annotated_type_name(annotation).removeprefix("typing.").replace("~", "")
 
 
 def _format_object(name: str | None, obj: object) -> str:
@@ -1145,14 +1900,25 @@ def _format_object(name: str | None, obj: object) -> str:
     return "\n".join(lines)
 
 
-def _get_signature(obj: Callable[..., object]) -> str:
+def _read_signature(obj: Callable[..., object]) -> inspect.Signature | None:
+    """``inspect.signature(obj)``, or ``None`` when ``inspect`` cannot read one."""
+    # So a signature `inspect` cannot read costs its own header, never the description:
+    # `inspect` raises for a builtin it has no data on (`getattr`, `dir`, `anext`) and for a
+    # `__signature__` that is not a `Signature`. Both exceptions are caught because the
+    # second case changed type -- observed: running `inspect.signature` on each under
+    # CPython 3.12.12, 3.13.12 and 3.14.3, the builtins raise ValueError on all three, the bad
+    # `__signature__` ValueError on 3.12/3.13 and TypeError on 3.14.
     try:
-        sig = inspect.signature(obj)
+        return inspect.signature(obj)
     except (TypeError, ValueError):
-        # `inspect` cannot tell (`getattr`, `dir`, `anext` among builtins): unknown, as
-        # `_static_signature` says for a class it cannot read. `()` would claim no arguments.
-        return _UNKNOWN_SIGNATURE
-    return _render_signature(sig)
+        return None
+
+
+def _get_signature(obj: Callable[..., object]) -> str:
+    sig = _read_signature(obj)
+    # Unknown, as `_static_signature` says for a class it cannot read. `()` would claim no
+    # arguments.
+    return _UNKNOWN_SIGNATURE if sig is None else _render_signature(sig)
 
 
 _NO_DESCRIPTION = "(no description available)"

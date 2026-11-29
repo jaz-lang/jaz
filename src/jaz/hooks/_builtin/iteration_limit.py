@@ -5,12 +5,11 @@ budgets owned by :class:`~BudgetPool`. Activate it via a
 propagating channel — ``with IterationLimit(max_iterations=50): jaz.invoke(...)`` — to cap
 an invoke and its nested invokes. It carries the limit *values* as constructor params:
 
-- ``max_iterations`` — the **hard** cap, a *count*: iterations are 0-based, so indices
-  ``0 .. max_iterations - 1`` run and the hook aborts the invoke on reaching
-  ``max_iterations``. The agent loop itself is unbounded — **this hook owns termination**.
-- ``warn_remaining`` — optional. When set, as the agent nears the cap (``max_iterations -
-  iteration <= warn_remaining``, i.e. this many turns or fewer left, counting the current one)
-  the caller's ``warning_text`` is emitted VERBATIM — the hook adds no framing of its own. This
+- ``max_iterations`` — the **hard** cap: the agent runs at most this many iterations
+  (``max_iterations=1`` allows one), and the hook aborts the invoke at the start of the next.
+  The agent loop itself is unbounded — **this hook owns termination**.
+- ``warn_remaining`` — optional. When set, as the agent nears the cap (this many turns or
+  fewer left, counting the current one) the caller's ``warning_text`` is emitted VERBATIM — the hook adds no framing of its own. This
   is an ABSOLUTE turn count, not a fraction of the cap. There is no buffer / overshoot region, no
   result-overriding ``ModifyExecResult``, and no separate last-turn notice; with no
   ``warn_remaining`` (⟺ no ``warning_text``, by the coupling) the hard stop is the only behaviour.
@@ -63,8 +62,8 @@ class IterationLimit(Hook):
     """Hard-stop the agent at its per-level REPL iteration limit.
 
     Stops the agent with :class:`~jaz.exceptions.IterationLimitExhaustedError` if it does not finish
-    within ``max_iterations`` iterations. Iterations are numbered from 0, so the agent runs
-    indices ``0`` through ``max_iterations - 1`` and is aborted on reaching ``max_iterations``.
+    within ``max_iterations`` iterations: ``max_iterations=1`` allows one iteration. The stop comes
+    at the start of the next iteration, before its LLM query.
 
     If ``warn_remaining`` is set, once that many iterations or fewer are left the caller's
     ``warning_text`` is emitted verbatim to nudge the agent to finish. There is no separate

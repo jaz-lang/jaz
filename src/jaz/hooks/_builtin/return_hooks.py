@@ -42,48 +42,100 @@ the agent submitted more work — which is control-plane authority and belongs t
 
 from __future__ import annotations
 
+import enum
 import inspect
+import logging
 import types
 from collections.abc import Callable
-from typing import TYPE_CHECKING, get_args, get_origin, overload
+from typing import (
+    TYPE_CHECKING,
+    Annotated,
+    ForwardRef,
+    Literal,
+    NewType,
+    TypeVar,
+    Union,
+    get_args,
+    get_origin,
+    overload,
+)
 
 from beartype.door import is_bearable
 from beartype.roar import BeartypeException
 
-from jaz._string_utils import summarize_exception
+from jaz._config import get_config
+from jaz._string_utils import abbreviate_string, summarize_exception
+from jaz._value_rendering import render_constructors
 from jaz.exceptions import ReturnTypeError
+from jaz.hooks._context import get_current_hooks
 from jaz.hooks._dispatcher import Hook
 from jaz.hooks.effects import (
-    AddInputs,
     AddMessages,
+    AddToNamespace,
     Effect,
     ModifyExecResult,
     ModifyInvokeResult,
 )
 from jaz.hooks.events import (
     InvokeComplete,
-    InvokeEnter,
     InvokeExit,
+    InvokeSend,
     LLMQueryEnter,
     REPLExecComplete,
+    REPLExecEnter,
 )
 from jaz.repl._types import Continue, Raise, Return
 
 if TYPE_CHECKING:
     from typing_extensions import TypeForm
 
+logger = logging.getLogger(__name__)
+
 
 def _format_type_name(t: object) -> str:
-    """Human-readable name for a type or type form: ``__name__`` for a concrete type (``int``),
-    else ``str()`` (``list[int]``). Local to this module — return-type rendering lives on
-    ``ReturnType`` rather than in the prompt builder, and this hook is its only consumer.
+    """A type or type form as it is written in source, every class by its short name.
+
+    ``Box[Apology] | None`` rather than ``str()``'s ``__main__.Box[__main__.Apology] | None``
+    (``typing.Optional[...]`` before 3.14): the short names are the ones ``ReturnType`` binds
+    in the REPL. A union is joined with ``|``, ``Optional[X]`` included, and ``typing.List``
+    is written ``list``.
     """
     # Kept local because #568 moved return-type rendering onto this hook; there is no shared
     # formatter left to call.
-    return t.__name__ if isinstance(t, type) else str(t)
+    if t is None or t is types.NoneType:
+        return "None"
+    if t is Ellipsis:
+        return "..."
+    if isinstance(t, str):
+        return t
+    if isinstance(t, ForwardRef):
+        return t.__forward_arg__
+    if isinstance(t, list):  # `Callable`'s parameter list
+        return "[" + ", ".join(_format_type_name(a) for a in t) + "]"
+    origin, args = get_origin(t), get_args(t)
+    if origin is Union or origin is types.UnionType:
+        return " | ".join(_format_type_name(a) for a in args)
+    if origin is Literal:
+        # An enum member is written as it is in source (`Color.RED`), not as its repr.
+        values = (
+            f"{type(a).__name__}.{a.name}" if isinstance(a, enum.Enum) else repr(a)
+            for a in args
+        )
+        return f"Literal[{', '.join(values)}]"
+    if origin is Annotated:
+        metadata = ", ".join(repr(a) for a in args[1:])
+        return f"Annotated[{_format_type_name(args[0])}, {metadata}]"
+    if origin is not None:
+        name = getattr(origin, "__name__", None) or str(origin).removeprefix("typing.")
+        # An origin with no arguments is the empty-tuple form, `tuple[()]`: a bare `tuple` has no
+        # origin and is written by the branch below.
+        return f"{name}[{', '.join(_format_type_name(a) for a in args) or '()'}]"
+    if isinstance(t, (type, TypeVar, NewType)):
+        return t.__name__
+    return str(t).removeprefix("typing.")
 
 
-# Modules whose classes ``_bindable_types`` never adds as inputs:
+# Modules whose classes ``_bindable_types`` never binds:
 # ``builtins`` is normally already reachable (and rebinding ``str``/``list`` would shadow the real
 # one), while ``typing``/``typing_extensions`` hold special forms that are annotations, not
 # constructors.
@@ -117,7 +169,7 @@ def _bindable_types(return_type: object) -> dict[str, type]:
     # used to be unsatisfiable — the agent wrote ``return Apology(...)`` and got a NameError,
     # then looped until the iteration/budget cap. The class object lives in the caller's
     # namespace, which the sandboxed REPL cannot reach and (with imports denied by default)
-    # cannot import. Adding it as an input is what makes a declared custom return type
+    # cannot import. Binding it in the REPL is what makes a declared custom return type
     # constructible; see #1311.
     found: dict[str, type] = {}
     seen: set[int] = set()
@@ -140,7 +192,7 @@ def _bindable_types(return_type: object) -> dict[str, type]:
             and not inspect.isabstract(t)
             # A Protocol is a structural annotation, not a constructor, and — unlike an ABC —
             # ``inspect.isabstract`` returns False for one, so it needs its own check. Adding
-            # it would be worse than adding nothing: its input block would render
+            # it would be worse than adding nothing: the <return_type> block would render
             # ``Speaker(*args, **kwargs)`` as a constructor while
             # ``Speaker()`` raises ``TypeError: Protocols cannot be instantiated``, pointing
             # the agent at a call that can never succeed. Reachable because ``is_bearable``
@@ -182,6 +234,8 @@ def _bindable_types(return_type: object) -> dict[str, type]:
         for arg in get_args(t):
             walk(arg)
 
+    # TODO(#1935): a pydantic generic (`Box[Apology]`) is a subclass with no `get_args`; walk its
+    # `__pydantic_generic_metadata__` too.
     walk(return_type)
     return found
 
@@ -281,18 +335,21 @@ class ReturnType[ReturnT](Hook):
 
     Every class in the type other than a builtin — your own (``Apology``, ``list[Apology]``,
     ``Apology | None``), the standard library's (``datetime.date``) or an installed package's
-    (``np.ndarray``) — is **added as an input** under its own name: it renders in the prompt
-    like any input (constructor signature, docstring, members) and binds in the REPL, so the
-    agent can ``return Apology(...)`` without importing anything. A large library class renders
-    as large as it would if passed by hand. Builtins, typing forms, protocols and abstract
-    classes are not added. That includes the exceptions outside ``Exception``
-    (``KeyboardInterrupt``, ``SystemExit``, ``BaseException``, …), which the default REPL does not
-    give the agent, so a return type naming one exactly cannot be constructed unless you pass
-    the class as an input yourself. A name the caller already passes as an input or a
-    ``jaz.scope`` value is left alone. Another hook adding the same class under the same name is
-    fine; a *different* value under that name raises
-    :class:`~jaz.exceptions.REPLInputConflictError`. If another hook drops the caller's
-    same-named input, nothing binds the class.
+    (``np.ndarray``) — is **bound in the agent's REPL** under its own name before its first code
+    runs, so the agent can ``return Apology(...)`` without importing anything. The
+    ``<return_type>`` block describes each one by how to build it: its constructor signature,
+    its docstring, an enum's members, and its alternative constructors (a classmethod or
+    staticmethod annotated as returning the class, or an unannotated classmethod), each with its
+    docstring. Each description is laid out as an input's is, under its name, and is cut to the
+    protocol's ``max_invoke_input_length`` like one. Its other members are not listed, so a
+    large library class such as ``pd.DataFrame`` costs a fraction of what it renders as when
+    passed as an input. Builtins, typing forms, protocols and abstract classes are not bound.
+    That includes the exceptions outside ``Exception`` (``KeyboardInterrupt``, ``SystemExit``,
+    ``BaseException``, …), which the default REPL does not give the agent, so a return type
+    naming one exactly cannot be constructed unless you pass the class as an input yourself. A
+    name the invoke already binds — an input, including one another hook adds, or a
+    ``jaz.scope`` value — is left alone and not described. If another hook drops the caller's
+    same-named input, the class is bound in its place.
 
     Passed positionally — the usual form, and the only one that types the call statically —
     it applies to that invoke alone. Under ``with`` it also applies to every invoke nested
@@ -319,11 +376,12 @@ class ReturnType[ReturnT](Hook):
     # The whole return-*type* contract lives in this hook, driven entirely by events +
     # effects — ``invoke``, ``agent`` and the REPL know nothing about return types.
     #
-    # Mechanics: handles ``InvokeEnter`` (adds the type's constituent classes as inputs via
-    # ``AddInputs`` — see ``_bindable_types`` for why and ``on_invoke_enter`` for the
-    # composition), ``LLMQueryEnter`` (injects the ``<return_type>`` block as a
-    # *persistent* user message on the first turn only, so it carries forward without being
-    # repeated), ``REPLExecComplete`` (the per-turn check — a mismatched ``Return`` is downgraded
+    # Mechanics: handles ``InvokeSend`` (decides which of the type's constituent classes this
+    # invoke gets — see ``_bindable_types`` for why and ``on_invoke_send`` for the
+    # composition), ``LLMQueryEnter`` (injects the ``<return_type>`` block, describing those
+    # classes, as a *persistent* user message on the first turn only, so it carries forward
+    # without being repeated), ``REPLExecEnter`` (binds them via ``AddToNamespace`` before the
+    # invoke's first code runs), ``REPLExecComplete`` (the per-turn check — a mismatched ``Return`` is downgraded
     # via ``ModifyExecResult`` to a ``Continue`` carrying a ``ReturnTypeError``) and
     # ``InvokeComplete`` (a terminal backstop that downgrades a still-mismatched final ``Return``
     # to a ``Raise`` via ``ModifyInvokeResult``, message augmented with the offending value, matching
@@ -388,9 +446,17 @@ class ReturnType[ReturnT](Hook):
             raise ValueError(f"max_failures must be >= 0, got {max_failures!r}")
         self.max_failures = max_failures
         # The classes the agent must be able to construct to satisfy this type, keyed by the
-        # name it will use. Computed once here (the type is fixed at construction) and added as
-        # inputs to each invoke — see ``_bindable_types``.
+        # name it will use. Computed once here (the type is fixed at construction) and bound in
+        # each invoke's REPL — see ``_bindable_types``.
         self._bindable = _bindable_types(return_type)
+        # invoke_id -> the classes this invoke gets: ``_bindable`` less the names its committed
+        # inputs and scope already bind. Decided at InvokeSend and popped when they are bound
+        # at the invoke's first REPLExecEnter (or at InvokeExit, for an invoke that never
+        # executed code).
+        self._provided: dict[str, dict[str, type]] = {}
+        # invoke_id -> the <return_type> block, built at InvokeSend, where everything it
+        # depends on is known, and popped by the first-turn LLMQueryEnter (or at InvokeExit).
+        self._blocks: dict[str, str] = {}
         # invoke_id -> the Return the per-turn REPLExecComplete check already type-checked OK.
         # The InvokeComplete backstop skips re-running is_bearable when that same object is the
         # invoke's final result (the overwhelmingly-common no-override path), so a side-effecting
@@ -402,37 +468,137 @@ class ReturnType[ReturnT](Hook):
         # ``ValidateReturn._failures``; released at InvokeExit like ``_checked_ok``.
         self._failures: dict[str, int] = {}
 
-    def on_invoke_enter(self, event: InvokeEnter) -> list[Effect]:
-        # Executive call (user, 2026-10-07): the classes go in as INPUTS, not namespace-only
-        # bindings. The input machinery renders a class as its constructor signature,
-        # docstring and members, and binds it in the REPL, so this hook needs no rendering of
-        # its own, no per-invoke state, and no REPLExecEnter timing. Rejected: AddToNamespace
-        # plus a hand-built constructor line in the <return_type> block, which needed both, and
-        # which tracked the committed inputs at InvokeSend.
+    def on_invoke_send(self, event: InvokeSend) -> list[Effect]:
+        # Executive call (user, 2026-11-28), superseding the 2026-10-07 one that added these
+        # classes as INPUTS: the hook binds them namespace-only and describes them itself, by
+        # their constructors (`render_constructors`). Only classes this hook provides; a class
+        # passed as an input still renders in full. The reason is cost, and that the agent's job
+        # with a return type is to build one, which a member walk does not help with. Observed
+        # with pandas 3.1.1 on Python 3.14.3: as an input `pd.DataFrame` renders 456,960
+        # characters, cut by the 50,000-character input cap to its first and last members
+        # alphabetically; by its constructors, 11,071. Rejected: keeping them inputs and passing
+        # the prompt builder which ones to render compactly, which needs a new parameter on the
+        # public protocol's prompt methods. What 2026-10-07 rejected this shape for (a rendering
+        # of its own, per-invoke state, REPLExecEnter timing, reading the committed inputs at
+        # InvokeSend) is what it takes.
         #
-        # Library classes are added and rendered like the caller's own (executive call, user,
-        # 2026-10-08): `ReturnType(X)` means the same as passing `X=X`. Rejected: adding only the
-        # caller's own classes, which leaves `ReturnType(Decimal)` unconstructible with imports
-        # denied and needs a fuzzy "whose code is this" test, and binding library classes
-        # namespace-only, which brings back a second mechanism. How large a big class renders
-        # (`np.ndarray`: ~50K characters) is a property of input rendering, tracked in #1601.
+        # Still standing from 2026-10-08: library classes are bound like the caller's own, so
+        # `ReturnType(Decimal)` is constructible with imports denied.
         #
-        # What that costs, accepted: AddInputs is applied at InvokeEnter, before any hook's
-        # adds or drops are folded in, so this sees only the caller's inputs and the scope. A
-        # caller-passed name is skipped (the caller's value wins, and re-adding it would raise);
-        # another hook adding the same name coalesces when the class is the same and raises
-        # REPLInputConflictError when it differs; and a hook that drops the caller's same-named
-        # input leaves nothing bound.
-        #
-        # Not declared in ``reserved_input_names``: two ``ReturnType`` hooks with the same type
-        # would both declare the name, and the seed-time check rejects two declarers regardless
-        # of value, where the runtime coalesces an identical add -- so declaring would break
-        # ``with ReturnType(Apology):`` around ``invoke(ReturnType(Apology), ...)``.
+        # Decided at InvokeSend because it carries the COMMITTED inputs: a name any of them
+        # binds -- the caller's, or one another hook adds or leaves after dropping the caller's
+        # -- is left alone and not described, whatever its value, and so is a scoped name.
         taken = event.inputs.keys() | event.scope.keys()
-        to_add: dict[str, object] = {
-            n: t for n, t in self._bindable.items() if n not in taken
-        }
-        return [AddInputs(inputs=to_add)] if to_add else []
+        provided = {n: t for n, t in self._bindable.items() if n not in taken}
+        if provided:
+            self._provided[event.invoke_id] = provided
+        self._blocks[event.invoke_id] = self._return_type_block(provided, event)
+        return []
+
+    def _return_type_block(self, provided: dict[str, type], event: InvokeSend) -> str:
+        """The <return_type> message: the type, then each provided class as an input renders."""
+        # Laid out as the prompt templates lay out inputs and scoped values (`user_prompt.jinja2`,
+        # `system_prompt.jinja2`): one block per variable, the tag its bound name, then a sentence
+        # naming them. The layout is an executive call (user, 2026-11-29); rejected, a third
+        # phrasing ("Bound in your REPL to build it from:") for what the agent is told twice
+        # already in one form. Implementation choices, proposed with it, not decided one by one:
+        # the sentence follows the blocks as in both templates; `type=` is
+        # `value.__class__.__name__` as for an input, so a pydantic model shows its metaclass;
+        # and the second sentence depends on how the hook was activated.
+        parts = [_format_type_name(self.return_type)]
+        if not event.recursion_disabled and self._propagates():
+            # Right after the type line, so "this type" has its referent, and whether or not a
+            # class is bound (executive calls, user, 2026-11-29): the agent must know a
+            # sub-invoke is held to the type before it delegates. It says the agent's own
+            # result is held too, which nothing else in the prompt states. Rejected: a clause on
+            # the bound-classes sentence ("whose result must be of the same type"), whose
+            # "same type" read as the class's, and which left `with ReturnType(int)` silent.
+            parts.append("You and every `invoke()` you make must return this type.")
+        if provided:
+            parts.extend(
+                f'<{n} type="{t.__class__.__name__}">\n{self._contained_description(n, t)}\n</{n}>'
+                for n, t in provided.items()
+            )
+            parts.append(self._provided_sentence(list(provided), event))
+        return "<return_type>\n\n" + "\n\n".join(parts) + "\n\n</return_type>"
+
+    def _propagates(self) -> bool:
+        # Read per invoke from the propagating hook context: an instance is live in one scope
+        # at a time, so it is on that context exactly when it was entered with `with` and
+        # reaches nested invokes.
+        return any(h is self for h in get_current_hooks().hooks)
+
+    @staticmethod
+    def _contained_description(name: str, cls: type) -> str:
+        # Contained, so a description that raises costs its own block rather than the whole
+        # message: the hook's exception would be logged and the block never written, leaving
+        # the agent with the class bound but no return type stated at all.
+        try:
+            return ReturnType._describe(name, cls)
+        except Exception:  # noqa: BLE001 — rendering runs the class's code
+            logger.debug(
+                "Describing %r raised; rendered as unreadable", name, exc_info=True
+            )
+            return f"`{name}` [class] (unreadable)"
+
+    @staticmethod
+    def _describe(name: str, cls: type) -> str:
+        # Cut to the protocol's `max_invoke_input_length`, as an input's description is
+        # (`protocol/_prompts.py`), so a class with an enormous docstring costs no more here than
+        # it would as an input. Read from the protocol of the config in effect, as the console
+        # reads it; a protocol that has no such cap leaves the description whole. Known gap: a
+        # POSITIONAL `ConfigOverride(protocol=...)` is resolved into the invoke's Agent and no
+        # event carries it, so such an invoke's descriptions are cut to the enclosing config's
+        # cap (observed: a positional cap of 500 left a 10,000-character docstring whole).
+        description = render_constructors(name, cls)
+        cap = getattr(get_config().protocol, "max_invoke_input_length", None)
+        return (
+            abbreviate_string(description, cap)[0]
+            if isinstance(cap, int)
+            else description
+        )
+
+    def _provided_sentence(self, names: list[str], event: InvokeSend) -> str:
+        # The input and scoped-value sentences, adapted. The second sentence depends on how this
+        # hook was activated (`_propagates`), and is shown only when the agent can make an
+        # `invoke()`.
+        plural = len(names) > 1
+        listed = "`" + "`, `".join(names) + "`"
+        sentence = (
+            f"The variable{'s' if plural else ''} {listed} {'are' if plural else 'is'} "
+            "available in your REPL with descriptions given above."
+        )
+        if event.recursion_disabled:
+            return sentence
+        if self._propagates():
+            return sentence + (
+                f"\n{'They are' if plural else 'It is'} also available to every `invoke()` you "
+                "make."
+            )
+        return sentence + (
+            f"\n{'They are' if plural else 'It is'} not automatically available to `invoke()` "
+            f"calls you make, so pass {'them' if plural else 'it'} explicitly to a sub-invoke "
+            f"that needs {'them' if plural else 'it'}."
+        )
+
+    def on_repl_exec_enter(self, event: REPLExecEnter) -> list[Effect]:
+        # The invoke's first execution binds them; popping makes it the only one. A later
+        # turn does not re-bind a name the agent deleted or reassigned: what its own code did
+        # to its namespace stands. Popping rather than re-checking every turn also means a
+        # REPL that reports less of its namespace than it holds (``REPLExecEnter.namespace``
+        # allows it) cannot make this re-add a name it already bound, which raises.
+        provided = self._provided.pop(event.invoke_id, None)
+        if not provided:
+            return []
+        # Not declared in ``reserved_namespace_names``: two ``ReturnType`` hooks with the same
+        # type would both declare the name, and the seed-time check rejects two declarers
+        # regardless of value, where the runtime coalesces an identical add -- so declaring
+        # would break ``with ReturnType(Apology):`` around ``invoke(ReturnType(Apology), ...)``.
+        # No check against ``event.namespace``: at an invoke's first execution it holds only the
+        # committed inputs and scope, which ``on_invoke_send`` already excluded. Another hook
+        # adding the same name in the same turn coalesces when the class is the same and raises
+        # REPLInputConflictError when it differs, as any two adds do.
+        return [AddToNamespace(entries=dict(provided))]
 
     def on_llm_query_enter(self, event: LLMQueryEnter) -> list[Effect]:
         # First turn only: inject the <return_type> block once, as a persistent user message so it
@@ -441,9 +607,10 @@ class ReturnType[ReturnT](Hook):
         # Iterations are 0-based (#719), so the first turn is 0.
         if event.iteration != 0:
             return []
-        block = (
-            f"<return_type>\n\n{_format_type_name(self.return_type)}\n\n</return_type>"
-        )
+        # TODO(#1933): a `ReturnType` under `with` plus one passed positionally each inject a block.
+        block = self._blocks.pop(event.invoke_id, None)
+        if block is None:
+            return []
         return [
             AddMessages(
                 messages=[{"role": "user", "content": block}],
@@ -534,6 +701,8 @@ class ReturnType[ReturnT](Hook):
         # completed path Complete already popped it and this is a no-op.
         self._checked_ok.pop(event.invoke_id, None)
         self._failures.pop(event.invoke_id, None)
+        self._provided.pop(event.invoke_id, None)
+        self._blocks.pop(event.invoke_id, None)
         return []
 
 

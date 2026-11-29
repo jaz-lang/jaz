@@ -61,7 +61,7 @@ from ._scope import scope
 from ._sentinel import UNSET, UnsetType
 from ._template_loader import add_template_loader
 
-__version__ = "0.2.0b1"
+__version__ = "0.2.0b2"
 
 # The v1 public API — the documented, supported surface (API-surface review,
 # 2026-07-26). `__all__` is the single source of truth for several things at once:
@@ -163,9 +163,9 @@ __all__ = [
     # environment. If JAZ ever targets notebooks, this decision flips (that is exactly why
     # huggingface_hub ships `notebook_login()`), and #1076 is where it gets revisited.
     #
-    # The rejected alternative was promoting `set_credential` too, on the grounds that the
-    # console binds it anyway so the privacy is a fiction. It is not a fiction: it is the
-    # same category `jprint` and the `>`/`<-`/`?`/`%` sigils already occupy — supported,
+    # The rejected alternative was promoting the writer too, on the grounds that the console
+    # uses it anyway so the privacy is a fiction. It is not a fiction: the console's `/login`
+    # is in the same category `jprint` and the `%`/`<-`/`?` sigils occupy — supported,
     # documented and stable as *console* affordances, never importable API.
     #
     # What the underscore buys is CONVENTION, not enforcement, and it is worth being exact

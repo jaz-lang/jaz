@@ -9,9 +9,6 @@ Configuring JAZ is not agent execution and does not go through this taxonomy: ca
 function wrongly raises the builtin that fits (``ValueError``, ``TypeError``), and a component
 validating input with someone else's library raises that library's error — registering a template
 loader surfaces ``jinja2.TemplateSyntaxError``. Each such function documents what it raises.
-
-Exceptions raised by hooks are unstable API: the hook system is experimental, so the errors it
-raises may be renamed, re-rooted, or removed in a future release.
 """
 
 # Whether a new error belongs in this taxonomy is two questions, and it needs both: can a caller of

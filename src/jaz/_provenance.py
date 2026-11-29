@@ -68,6 +68,10 @@ class MessageKind(StrEnum):
     ``AddMessages`` (e.g. a compaction summary) — distinguishable from a genuine turn.
     """
 
+    # In a `jaz._thread.Thread` (private; the console's sessions) each later invoke's opening
+    # message is stamped `SEED` too, after the earlier invokes' turns. There the seed messages
+    # are not a prefix, which a consumer that protects "the seed" as one has to allow for.
+
     SEED = "seed"
     ASSISTANT = "assistant"
     OBSERVATION = "observation"

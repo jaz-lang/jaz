@@ -46,9 +46,6 @@ A complete first hook — count the turns, nudge the agent, then stop it::
 
 Before writing your own, check the battery hooks — limits, budgets, logging, tracing and
 replay are already covered.
-
-**Experimental.** The hook system is an experimental feature; its interfaces may change
-in a future release.
 """
 
 # The event/effect *vocabulary* deliberately lives in the ``events`` / ``effects``

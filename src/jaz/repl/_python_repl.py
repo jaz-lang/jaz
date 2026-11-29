@@ -10,9 +10,10 @@ from contextlib import contextmanager
 from dataclasses import dataclass, field
 from enum import StrEnum
 from io import StringIO
-from types import CodeType, MappingProxyType, TracebackType
+from types import CodeType, MappingProxyType, ModuleType, TracebackType
 from typing import Any, Final, Literal, override
 
+from jaz._agent_code import REPL_FILENAME_PREFIX, is_agent_code
 from jaz._component import repr_call
 from jaz._string_utils import summarize_exception
 from jaz._template_loader import _jinja_env
@@ -179,14 +180,10 @@ def _reraise_if_fatal(e: BaseException, timeout_owner: object) -> None:
 # wrappers, so the file and import allow-lists hold; what is bypassed is specifically the attribute
 # axis.)
 #
-# EXECUTIVE CALL — this closes TODO(#827) in favour of hardening the SHIPPED DEFAULT, and reverses
-# this PR's own first cut, which denied these names only in the console settings helper's sandbox
-# pin (`console._HELPER_SANDBOX_OVERRIDE`) and left the default alone as "much larger blast radius,
-# and not this pin's call to make". That scoping was wrong: the helper is the *narrow* sandbox, and
-# the general REPL — which runs arbitrary model-generated code — is the one that actually needs the
-# hole closed. Fixing it per-caller means every future sandbox re-derives the same list, and the
-# one that forgets is silently escapable. The accepted cost is repo-wide: an agent that legitimately
-# walks a frame or traceback *object* (``tb_frame``, ``f_back``) is now denied by default and needs
+# EXECUTIVE CALL — the hole is closed in the SHIPPED DEFAULT rather than per caller: the default
+# REPL is the one that runs arbitrary model-generated code, and a per-caller deny list is one
+# forgotten caller from being escapable. The accepted cost is repo-wide: an agent that legitimately
+# walks a frame or traceback *object* (``tb_frame``, ``f_back``) is denied by default and needs
 # a host to widen the list.
 #
 # Scoped by REACHABILITY, and spelled out one name at a time — both narrow the deny set against the
@@ -201,9 +198,7 @@ def _reraise_if_fatal(e: BaseException, timeout_owner: object) -> None:
 # failed and denying it buys no containment. And an explicit name denies exactly the interpreter
 # surface, where a prefix glob would also catch any *ordinary* attribute starting with those two
 # letters (a component setting, a caller's data) — blast radius that grows with code nobody has
-# written yet. Denying the whole prefix surface uniformly was the first cut, free in the settings
-# helper's sandbox (its namespace holds three strings, so no legitimate turn reads any of these) and
-# not free as a shipped default.
+# written yet.
 #
 # The cost of enumerating is that the list does not self-extend: a future Python that adds a frame
 # attribute would be in neither list, which is why ``test_default_classifies_every_live_frame_
@@ -829,6 +824,10 @@ class PythonREPLState:
         repl_history: The REPL-history list the agent's code reads, one
             :class:`~jaz.repl.REPLHistoryEntry` per turn, appended to by
             ``PythonREPL.update_repl_history``; ``None`` when the history is withheld.
+        guarded_inputs: The input names that agent code may not reassign or delete: at first
+            every input ``initialize`` bound. ``PythonREPL.drop_from_namespace`` removes
+            each name it drops, for the rest of the invoke; the name is then an ordinary variable,
+            including when a hook binds it again.
     """
 
     # Public API (EXECUTIVE CALL, user, 2026-09-14): `initialize()` hands one to a caller and
@@ -874,6 +873,30 @@ class PythonREPLState:
     sandbox_builtins: dict[str, object] = field(default_factory=dict, repr=False)
     # `repr=False` for the same reason: when bound, the list prints inside that dict already.
     repl_history: list[object] | None = field(default=None, repr=False)
+    # `repr=False`: the names are `exec_globals`' input keys, already printed there.
+    #
+    # Released only by `drop_from_namespace` (the user's call, 2026-11-14). Outside agent code the
+    # framework writes the namespace only through `initialize`, `add_to_namespace` (which refuses
+    # an already-bound name) and `drop_from_namespace`, and the guard refuses agent code's static
+    # rebinds and `del`s; so, dynamic writes aside, an input's binding can only leave or change
+    # through a hook's `DropFromNamespace`. A deliberate drop means the agent is no longer meant to
+    # have that input (jaz-evals' `UnbindStringPrompts`, whose values the agent already has as
+    # prompt text), and jaz treats what `AddToNamespace` binds as an ordinary variable, so a drop
+    # then re-add, even within one `REPLExecEnter`, ends protection too. Rejected: releasing at
+    # each exec when the name no longer holds the input's object (a `globals()["x"] = ...` write
+    # silently ended protection for `x`), and releasing once the name is absent (kept protecting
+    # a hook's re-added value, against jaz's own treatment of `AddToNamespace` bindings). So a
+    # dynamic write does not release the name: later static `x = ...` code is still refused.
+    guarded_inputs: set[str] = field(default_factory=set, repr=False)
+
+
+def _held_modules(state: PythonREPLState) -> dict[str, ModuleType]:
+    """Each guarded input that holds a module, mapped to it."""
+    return {
+        name: value
+        for name in state.guarded_inputs
+        if isinstance(value := state.exec_globals.get(name), ModuleType)
+    }
 
 
 _ABSENT: Final = object()
@@ -1211,7 +1234,7 @@ class PythonREPL(BaseREPL[PythonREPLState]):
         kept: list[TracebackType] = []
         node = tb
         while node is not None:
-            if node.tb_frame.f_code.co_filename.startswith("<repl_"):
+            if is_agent_code(node.tb_frame.f_code):
                 kept.append(node)
             node = node.tb_next
         rebuilt: TracebackType | None = None
@@ -1553,8 +1576,9 @@ class PythonREPL(BaseREPL[PythonREPLState]):
         # Bound under the bare name `invoke` — there is no `jaz` namespace wrapping it (see
         # jaz._subinvoke). It sits in `__builtins__` with `__history__`, not in the exec globals,
         # which hold the host's inputs and the agent's variables. So an input named `invoke`, or
-        # the agent's own `invoke = ...`, shadows the primitive rather than replacing it, and
-        # `del invoke` brings it back. Chosen by the user on Claude's recommendation (2026-10-17).
+        # the agent's own `invoke = ...`, shadows the primitive rather than replacing it. The
+        # agent's own binding can be `del`-ed to bring the primitive back; an input named
+        # `invoke` cannot (agent code may not delete an input), so only a hook's drop restores it. Chosen by the user on Claude's recommendation (2026-10-17).
         # A hook's `AddToNamespace({"invoke": ...})` shadows it too, as an assignment would, and
         # a drop removes only such a shadow: the primitive is not a key of the agent's
         # `globals()` (see `get_namespace`), and `DisableRecursion` is what withholds it. Which
@@ -1587,6 +1611,7 @@ class PythonREPL(BaseREPL[PythonREPLState]):
             session_id=session_id,
             sandbox_builtins=allowed_builtins,
             repl_history=repl_history,
+            guarded_inputs=set(inputs),
         )
 
     @override
@@ -1738,6 +1763,9 @@ class PythonREPL(BaseREPL[PythonREPLState]):
         Naming ``__builtins__`` *itself* raises ``KeyEditDeniedError``: it holds the compiler
         sandbox, and unbinding the dict would strip import/attribute/builtins policy. A refused
         call removes nothing.
+
+        A dropped input is no longer guarded against rebinding by agent code (see
+        ``PythonREPLState.guarded_inputs``), even if a hook binds the name again.
         """
         # The union happens in composition, on `REPLExecContext.namespace_drops` (see the
         # dispatcher). The docstring says "the framework" instead: both names are private, so a
@@ -1781,8 +1809,10 @@ class PythonREPL(BaseREPL[PythonREPLState]):
                 + _missing_note(missing, builtins)
             )
         # Only the globals: a shadow goes, and whatever `__builtins__` holds under it shows again.
+        # A dropped input stops being guarded (see `PythonREPLState.guarded_inputs`).
         for name in names:
             state.exec_globals.pop(name, None)
+            state.guarded_inputs.discard(name)
 
     @contextmanager
     def _capture_print(
@@ -1862,6 +1892,7 @@ class PythonREPL(BaseREPL[PythonREPLState]):
         *,
         allow_top_level_await: bool,
         tag_raise: Callable[[object], object],
+        state: PythonREPLState,
     ) -> CodeType | ExecResult[Any]:
         """Parse + transform native ``return``/``raise`` and compile. Returns the compiled
         code object, or an error ``ExecResult`` to short-circuit. Shared by the sync ``_exec``
@@ -1890,6 +1921,8 @@ class PythonREPL(BaseREPL[PythonREPLState]):
                 allowed_write_attributes=self.allowed_write_attributes,
                 cookie_jar=jar,
                 tree=tree,
+                protected_names=state.guarded_inputs,
+                protected_modules=_held_modules(state),
             )
         # Catch ImportError too, not just SyntaxError: ImportPolicyChecker raises
         # ImportError (AllowedAttributesChecker raises SyntaxError), and a policy violation
@@ -2014,8 +2047,8 @@ class PythonREPL(BaseREPL[PythonREPLState]):
     def _repl_filename(self, state: PythonREPLState, code_id: str) -> str:
         # session_id in the filename avoids linecache collisions across sessions
         if state.session_id:
-            return f"<repl_{state.session_id}_{code_id}>"
-        return f"<repl_{code_id}>"
+            return f"{REPL_FILENAME_PREFIX}{state.session_id}_{code_id}>"
+        return f"{REPL_FILENAME_PREFIX}{code_id}>"
 
     # Pre-execution REPL-code validation moved to the ValidateREPLCode hook (#528): it
     # runs the validator at REPLExecSend and supplies a SupplyExecResult (skipping exec) on
@@ -2065,7 +2098,12 @@ class PythonREPL(BaseREPL[PythonREPLState]):
         tagged, tag_raise = self._new_raise_tagger()
         filename = self._repl_filename(state, code_id)
         compiled = self._compile_native(
-            src, code_id, filename, allow_top_level_await=False, tag_raise=tag_raise
+            src,
+            code_id,
+            filename,
+            allow_top_level_await=False,
+            tag_raise=tag_raise,
+            state=state,
         )
         if not isinstance(compiled, CodeType):
             return compiled
@@ -2121,7 +2159,12 @@ class PythonREPL(BaseREPL[PythonREPLState]):
         tagged, tag_raise = self._new_raise_tagger()
         filename = self._repl_filename(state, code_id)
         compiled = self._compile_native(
-            src, code_id, filename, allow_top_level_await=True, tag_raise=tag_raise
+            src,
+            code_id,
+            filename,
+            allow_top_level_await=True,
+            tag_raise=tag_raise,
+            state=state,
         )
         if not isinstance(compiled, CodeType):
             return compiled
@@ -2176,6 +2219,14 @@ class PythonREPL(BaseREPL[PythonREPLState]):
         as a recoverable :class:`~jaz.repl.Continue` and the code is not executed. Configuring
         ``allow_timeout_pragma=False`` turns that comment back into ordinary text.
 
+        Code that would reassign or delete an input at module level (an assignment, ``for``
+        target, ``def``, ``import``, ``del`` and the like; see ``state.guarded_inputs`` for which
+        inputs count) is not executed: the result is a recoverable
+        :class:`~jaz.repl.Continue` carrying a ``SyntaxError`` that names each such input and
+        line. Changing an input's contents in place (``data["k"] = v``) is allowed, and so is
+        importing the module an input already holds under that input's name (``import numpy as
+        np`` when ``np`` is ``numpy``).
+
         Arguments:
             src: The REPL command to execute
             code_id: The unique identifier for the REPL code
@@ -2188,7 +2239,9 @@ class PythonREPL(BaseREPL[PythonREPLState]):
             mutated in place.
         """
         # TODO: Rename code_id to iteration index? (The agent loop passes `str(iteration)`, which
-        # is 0-based since #719 — this name predates that and says nothing about the base.)
+        # is 0-based since #719 — this name predates that and says nothing about the base. In
+        # a `jaz._thread.Thread` it passes the run's number within the thread instead:
+        # `Agent._next_code_id`.)
         try:
             timeout = self._resolve_timeout(src)
         except REPLTimeoutPragmaError as e:

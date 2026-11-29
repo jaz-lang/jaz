@@ -127,9 +127,6 @@ Two deliberate non-uniformities in the records: only the message records carry `
 ``REPLExecEnter.namespace``/``REPLExecSend.namespace`` are exact for :class:`~jaz.repl.PythonREPL`
 and best-effort for a REPL whose namespace it cannot read (see :meth:`BaseREPL.get_namespace`).
 An observer written against one Send reads the others the same way.
-
-**Experimental.** The hook system is an experimental feature; its interfaces may change
-in a future release.
 """
 
 # The pipeline framing is design/design_features/span_event_lifecycle.md, fully landed:

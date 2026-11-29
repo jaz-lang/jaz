@@ -19,7 +19,7 @@ Within a console session, settings resolve lowest-to-highest: built-in defaults,
 startup flags (``--model``), then any in-session :func:`jaz.configure` / :class:`jaz.ConfigOverride`.
 
 Two backend settings are **rejected**, loudly: ``llm.api_key`` and ``llm.base_url``. A key belongs
-in ``~/.jaz/credentials.json`` (see ``set_credential``) or the environment (``OPENAI_API_KEY``,
+in ``~/.jaz/credentials.json`` (stored by the console's ``/login``) or the environment (``OPENAI_API_KEY``,
 ``ANTHROPIC_API_KEY``, …), never in a plaintext settings file; a ``base_url`` reroutes every
 request — with your key attached — so it is set per-session via ``jaz.configure`` rather than
 persisted here.
@@ -229,8 +229,8 @@ def _apply_settings_policy(parsed: Mapping[str, Any], path: Path) -> None:
             raise ValueError(
                 f"{path}: 'llm.{leaf}' cannot be set from a settings file — a persisted "
                 f"{leaf} would redirect or expose every request this machine makes, silently, "
-                f"for every later console session. Put a key in ~/.jaz/credentials.json (see "
-                f"set_credential) or the environment, and set a base_url per-session with "
+                f"for every later console session. Put a key in ~/.jaz/credentials.json (run "
+                f"/login in the jaz console) or the environment, and set a base_url per-session with "
                 f"jaz.configure(llm=...) in your own code.\n{SETTINGS_RECOVERY_HINT}"
             )
 

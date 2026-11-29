@@ -12,11 +12,13 @@ import copy
 import dataclasses
 import difflib
 import functools
+import itertools
 import json
 import math
 import os
 import re
 import sys
+import types
 import warnings
 
 # Module name is ``_litellm`` (private, like ``_agent``), deliberately NOT
@@ -31,6 +33,7 @@ from ..credentials import resolve_credential
 from ..exceptions import UnknownRequestParamWarning
 from ._base import BaseLLM, _require_model_id
 from ._exceptions import (
+    CONSOLE_POINTER,
     REDIRECT_LOOP_HINT,
     APIConnectionError,
     APIResponseValidationError,
@@ -209,13 +212,151 @@ def _litellm() -> Any:
     return litellm
 
 
-#: Appended to every mapped :class:`AuthenticationError`.
-#
-# `~/.jaz/credentials.json` has no public SDK writer — the supported way to fill it is the console
-# `set_credential(...)`, so an auth failure has to name that spelling or the store is unreachable
-# from the message. Provider-agnostic (`<provider>`, not a hardcoded vendor) because this one
-# backend serves every vendor.
-_CREDENTIAL_HINT = "\n\nTo store a key for this provider, run set_credential('<provider>') in the jaz console."
+def _routed_provider(litellm: Any, params: Mapping[str, Any]) -> str:
+    """The provider tag LiteLLM routes a call to, which is what the credentials store keys by."""
+    # Routed with the arguments `completion` routes with, since `custom_llm_provider` (and some
+    # `api_base`s) override the model's prefix
+    # (https://github.com/BerriAI/litellm/blob/v1.105.0/litellm/main.py#L5485-L5493).
+    return litellm.get_llm_provider(
+        model=params["model"],
+        custom_llm_provider=params.get("custom_llm_provider"),
+        api_base=params.get("api_base"),
+    )[1]
+
+
+def _provider_or_none(litellm: Any, params: Mapping[str, Any]) -> str | None:
+    """`_routed_provider` for an error's credential hint, or ``None`` when it cannot be routed."""
+    model = params.get("model")
+    if not isinstance(model, str) or not model:
+        return None
+    try:
+        return _routed_provider(litellm, params) or None
+    except Exception:
+        return None
+
+
+def _environment_supplies_key(litellm: Any, model: str, provider: str) -> bool:
+    """Whether LiteLLM finds ``provider``'s key variables exported for ``model``."""
+    # Checked for the routed `provider/model`, not the bare model: `validate_environment`
+    # routes by `model` alone
+    # (https://github.com/BerriAI/litellm/blob/v1.105.0/litellm/utils.py#L6733-L6737), so with
+    # `custom_llm_provider` (or an `api_base`) it would check another provider's variable.
+    routed_model = model if model.startswith(f"{provider}/") else f"{provider}/{model}"
+    return bool(litellm.validate_environment(routed_model).get("keys_in_environment"))
+
+
+class _OSWithout:
+    """The ``os`` module as seen with one environment variable unset."""
+
+    def __init__(self, hidden: str) -> None:
+        self.environ = {k: v for k, v in os.environ.items() if k != hidden}
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(os, name)
+
+
+def _only_accepted_variable_set(
+    litellm: Any, model: str, provider: str, name: str
+) -> bool:
+    """Whether ``name`` is the only variable LiteLLM accepts for ``provider`` that is set."""
+    # `validate_environment` says whether some accepted variable is set, never which, so it is
+    # asked again with `name` hidden: still satisfied means another accepted variable is set.
+    # Hidden in a copy whose `os` global it reads through (`"OPENAI_API_KEY" in os.environ`,
+    # https://github.com/BerriAI/litellm/blob/v1.105.0/litellm/utils.py#L6741), not by unsetting
+    # it: `os.environ` is process-wide, and a concurrent call would lose its key. If LiteLLM
+    # stops reading it that way, the copy still sees `name` and the answer is the unnamed
+    # phrasing, never a wrong name; so is any failure here.
+    # Implementation choice, not decided by the user: this needs no per-provider table of which
+    # variable LiteLLM sends first (gemini sends `GOOGLE_API_KEY` over `GEMINI_API_KEY`,
+    # https://github.com/BerriAI/litellm/blob/v1.105.0/litellm/llms/gemini/common_utils.py#L470-L471),
+    # at the cost of the unnamed phrasing whenever two accepted variables are set.
+    if not os.environ.get(name):
+        return False
+    try:
+        validate = litellm.validate_environment
+        hidden = types.FunctionType(
+            validate.__code__,
+            {**validate.__globals__, "os": _OSWithout(name)},
+            validate.__name__,
+            validate.__defaults__,
+            validate.__closure__,
+        )
+        hidden.__kwdefaults__ = validate.__kwdefaults__
+        return not _environment_supplies_key(
+            types.SimpleNamespace(validate_environment=hidden), model, provider
+        )
+    except Exception:
+        return False
+
+
+# The configured `api_key` as a `_key_source`; the hint's remedy differs for it.
+_CONFIGURED_KEY = "the configured `api_key`"
+
+
+def _key_source(
+    litellm: Any,
+    query_params: Mapping[str, Any],
+    params: Mapping[str, Any],
+    provider: str | None,
+) -> str | None:
+    """Where the key a failed call sent came from, for `_credential_hint`.
+
+    ``None`` when neither a configured ``api_key`` nor an exported variable was found: the key,
+    if any, came from the store, or the model could not be routed to look.
+    """
+    # The precedence `LiteLLM._stored_api_key` applies (configured → environment → store), read
+    # again after the failure: `params` cannot say it, since by then it carries a stored key too.
+    # It inherits that method's limitation for a provider whose check needs several variables
+    # (azure with only `AZURE_API_KEY` exported reads as no environment key; TODO(#1076)).
+    if query_params.get("api_key"):
+        return _CONFIGURED_KEY
+    model = params.get("model")
+    if not provider or not isinstance(model, str):
+        return None
+    try:
+        if not _environment_supplies_key(litellm, model, provider):
+            return None
+    except Exception:
+        return None
+    # The candidate name is the `<PROVIDER>_API_KEY` spelling the console's `/login` also
+    # assumes (`jaz._console._api_key_env_var`), named only when it is the sole accepted variable set
+    # (`_only_accepted_variable_set`). A provider satisfied by another variable, or by two
+    # (`GOOGLE_API_KEY` and `GEMINI_API_KEY` for gemini, AWS credentials for bedrock:
+    # https://github.com/BerriAI/litellm/blob/v1.105.0/litellm/utils.py#L6820-L6828 and #L6853),
+    # gets the unnamed phrasing.
+    env_var = f"{provider.upper()}_API_KEY"
+    if _only_accepted_variable_set(litellm, model, provider, env_var):
+        return f"the environment variable {env_var}"
+    return f"an environment variable LiteLLM reads for '{provider}'"
+
+
+def _credential_hint(provider: str | None, key_source: str | None = None) -> str:
+    """The text appended to a mapped :class:`AuthenticationError` that blames the key."""
+    # `~/.jaz/credentials.json` has no public SDK writer — the supported way to fill it is the
+    # console's `/login`, so an auth failure has to name that spelling or the store is
+    # unreachable from the message. It names the provider the call was routed to, which is the
+    # tag the store is keyed by (`_routed_provider`); a bare `/login`, which offers a menu,
+    # stands in only when the model could not be routed. The console recognises each
+    # form by `CONSOLE_POINTER` and adds no hint of its own beside it.
+    # A key from the environment or a configured `api_key` outranks the
+    # store, so storing one would change nothing; the hint names that source instead
+    # (`_key_source`). TODO(#1812): for a provider not authenticated by one API key (bedrock,
+    # vertex_ai) a stored key is inert, so the hint points at a remedy that cannot work.
+    # Removing a configured key hands the call to an exported variable before the store, so
+    # only correcting it is a sure remedy.
+    if key_source == _CONFIGURED_KEY:
+        return (
+            f"\n\nThe rejected key came from {key_source}, which outranks both the environment "
+            f"and a key stored in {CONSOLE_POINTER}; correct that key instead."
+        )
+    if key_source is not None:
+        return (
+            f"\n\nThe rejected key came from {key_source}, which outranks a key stored in "
+            f"{CONSOLE_POINTER}; correct or remove that variable instead."
+        )
+    command = f"/login {provider}" if provider else "/login"
+    return f"\n\nTo store a key for this provider, run {command} in {CONSOLE_POINTER}."
+
 
 # The class name LiteLLM puts in front of every message ("litellm.RateLimitError: "). It can be
 # nested and repeated: "litellm.InternalServerError: InternalServerError: OpenAIException - ..."
@@ -279,6 +420,10 @@ class _Chain(NamedTuple):
     # said timeout (see `_transport_failure`).
     failed: BaseException | None
     said_timeout: bool
+    # The provider tag the call was routed to, for the credential hint (`_credential_hint`).
+    provider: str | None = None
+    # Where the key the call sent came from, for the same hint (`_key_source`).
+    key_source: str | None = None
 
 
 def _classes(module: Any, *names: str) -> tuple[type, ...]:
@@ -311,7 +456,11 @@ def _base_llm_exception() -> tuple[type, ...]:
 
 
 def _chain(
-    litellm: Any, exc: BaseException, handling: BaseException | None = None
+    litellm: Any,
+    exc: BaseException,
+    handling: BaseException | None = None,
+    provider: str | None = None,
+    key_source: str | None = None,
 ) -> _Chain:
     """Walk the chain under ``exc`` once and read off what the mapping needs."""
     import httpx
@@ -393,7 +542,16 @@ def _chain(
             failed = link
             break
         said_timeout = said_timeout or isinstance(link, timeouts)
-    return _Chain(exc, tuple(links), provider_error, response, failed, said_timeout)
+    return _Chain(
+        exc,
+        tuple(links),
+        provider_error,
+        response,
+        failed,
+        said_timeout,
+        provider,
+        key_source,
+    )
 
 
 def _provider_status(chain: _Chain) -> int | None:
@@ -822,10 +980,14 @@ def _error_says_quota(error: dict[str, Any], *, relayed: bool) -> bool:
 
 
 def _mapped_exception(
-    litellm: Any, exc: BaseException, handling: BaseException | None = None
+    litellm: Any,
+    exc: BaseException,
+    handling: BaseException | None = None,
+    provider: str | None = None,
+    key_source: str | None = None,
 ) -> Exception | None:
     """Translate a LiteLLM exception into JAZ's error taxonomy, or ``None`` to re-raise as-is."""
-    chain = _chain(litellm, exc, handling)
+    chain = _chain(litellm, exc, handling, provider, key_source)
     mapped = _classified(litellm, chain)
     if (
         isinstance(mapped, LLMError)
@@ -925,7 +1087,8 @@ def _classified(litellm: Any, chain: _Chain) -> Exception | None:
         and _is_bad_credential(chain)
     ):
         return AuthenticationError(
-            f"{mapped.message}{_CREDENTIAL_HINT}", status_code=mapped.status_code
+            f"{mapped.message}{_credential_hint(chain.provider, chain.key_source)}",
+            status_code=mapped.status_code,
         )
     # OpenRouter answers a moderation flag or a model's refusal with a 403, the status it also
     # uses for a key's missing permission; its body tells them apart (see
@@ -1201,6 +1364,39 @@ def _together_overflow(exc: BaseException, status: int | None) -> bool:
     return status == 403 and getattr(exc, "llm_provider", None) == "together_ai"
 
 
+def _redirect_dropping_authorization(chain: _Chain) -> tuple[str, str] | None:
+    """The origins of the redirect that dropped the request's ``Authorization`` header, if one did."""
+    # httpx follows a redirect without `Authorization` when the origin changes, unless it is an
+    # http-to-https upgrade of the same host on default ports
+    # (https://github.com/encode/httpx/blob/0.28.1/httpx/_client.py#L552-L556 and `_is_https_redirect`,
+    # #L62-L74), and the new address then answers 401 to a key that was never sent. The hop is
+    # read off the requests httpx sent, header present before it and absent after, rather than
+    # re-deriving httpx's origin rule, so a key sent another way (`anthropic/`'s `x-api-key`,
+    # which httpx keeps) is not reported. Every `httpx.HTTPStatusError` in the chain is read: on
+    # LiteLLM's own handlers the first is its `MaskedHTTPStatusError`, which rebuilds the
+    # response without its history and raises `from None`, leaving the original as its
+    # `__context__`
+    # (https://github.com/BerriAI/litellm/blob/v1.105.0/litellm/llms/custom_httpx/http_handler.py#L522-L529
+    # and #L583-L601). Origins only: a URL's path or query can carry a key.
+    import httpx
+
+    for link in chain.links:
+        if not isinstance(link, httpx.HTTPStatusError) or not link.response.history:
+            continue
+        requests = [hop.request for hop in link.response.history]
+        requests.append(link.response.request)
+        for before, after in itertools.pairwise(requests):
+            if (
+                "authorization" in before.headers
+                and "authorization" not in after.headers
+            ):
+                return (
+                    f"{before.url.scheme}://{before.url.netloc.decode('ascii')}",
+                    f"{after.url.scheme}://{after.url.netloc.decode('ascii')}",
+                )
+    return None
+
+
 def _mapped_by_class(litellm: Any, chain: _Chain) -> Exception | None:
     """Translate a LiteLLM exception by its class and the provider's status.
 
@@ -1269,7 +1465,9 @@ def _mapped_by_class(litellm: Any, chain: _Chain) -> Exception | None:
     if setup is not None:
         if "api_key" not in str(setup):
             return None
-        return AuthenticationError(f"{message}{_CREDENTIAL_HINT}")
+        return AuthenticationError(
+            f"{message}{_credential_hint(chain.provider, chain.key_source)}"
+        )
     # LiteLLM's own provider handlers raise a plain `ValueError` when they have no key to send,
     # before any request: Gemini's "Missing Gemini API key"
     # (https://github.com/BerriAI/litellm/blob/v1.105.0/litellm/llms/vertex_ai/vertex_llm_base.py#L725-L728),
@@ -1297,7 +1495,9 @@ def _mapped_by_class(litellm: Any, chain: _Chain) -> Exception | None:
         # The handler's own text: LiteLLM's catch-all message around it carries its traceback
         # and a "This looks like a bug in LiteLLM" footer
         # (https://github.com/BerriAI/litellm/blob/v1.105.0/litellm/litellm_core_utils/exception_mapping_utils.py#L2691-L2706).
-        return AuthenticationError(f"{chain.failed}{_CREDENTIAL_HINT}")
+        return AuthenticationError(
+            f"{chain.failed}{_credential_hint(chain.provider, chain.key_source)}"
+        )
     rows: list[tuple[Any, str, type[LLMError]]] = [
         (le, "ContextWindowExceededError", ContextWindowExceededError),
         (le, "ContentPolicyViolationError", ContentPolicyViolationError),
@@ -1393,10 +1593,16 @@ def _mapped_by_class(litellm: Any, chain: _Chain) -> Exception | None:
                 ServerError if issubclass(by_status, InternalServerError) else by_status
             )
     if jaz_type is AuthenticationError:
-        # TODO(#1747): a 401 after a cross-origin 307/308, which strips `Authorization`, blames
-        # the key here though the address is what is wrong. TODO(#1771): so does OpenAI's 401
-        # for an IP outside the project's allow-list, which carries no code to tell it apart.
-        message = f"{message}{_CREDENTIAL_HINT}"
+        # TODO(#1771): OpenAI's 401 for an IP outside the project's allow-list blames the key
+        # here though the network is what is wrong, and it carries no code to tell it apart.
+        dropped = _redirect_dropping_authorization(chain)
+        if dropped is None:
+            message = f"{message}{_credential_hint(chain.provider, chain.key_source)}"
+        else:
+            message = (
+                f"{message}\n\nThe redirect from {dropped[0]} to {dropped[1]} dropped the "
+                "Authorization header, so the key was never sent there; check api_base."
+            )
     if jaz_type is NotFoundError and status is not None and 300 <= status <= 399:
         # LiteLLM's message for one is empty on most routes and only "Error code: 300" on
         # `openai/`, so the status goes in the hint.
@@ -1892,9 +2098,9 @@ class LiteLLM(BaseLLM):
         # provider. What varies is the FILE. `Agent.__init__` does
         # `self.llm_client = self.config.llm`, reusing the configured instance rather than
         # rebuilding it, so a key resolved at construction is the only key that instance will ever
-        # have. Per-request resolution is therefore the sole reason `set_credential(...)` followed
-        # by an `invoke(...)` works without restarting the console — the "takes effect from the
-        # next agent run" promise in `jaz._console.set_credential`. A backend that resolves at
+        # have. Per-request resolution is therefore the sole reason a `/login` followed by a
+        # prompt works without restarting the console — the "takes effect from the next agent
+        # run" promise `/login` makes. A backend that resolves at
         # construction would not honour it (see `jaz/credentials.py`).
         #
         # Cost is not a consideration and should not become one: this runs immediately before a
@@ -1918,7 +2124,7 @@ class LiteLLM(BaseLLM):
         if not isinstance(model, str) or not model:
             return None
         try:
-            provider = litellm.get_llm_provider(model=model)[1]
+            provider = _routed_provider(litellm, params)
         except Exception:
             # An unroutable/unknown model is LiteLLM's error to raise on the call itself, with
             # a far better message than anything this resolution step could produce. Declining
@@ -1948,8 +2154,9 @@ class LiteLLM(BaseLLM):
         # are the same shape, and there an injected `api_key` is merely inert. Tracked in #1076
         # with the rest of the multi-backend credential model; the single-key providers the store
         # is actually used for are correct.
+        #
         try:
-            if litellm.validate_environment(model).get("keys_in_environment"):
+            if _environment_supplies_key(litellm, model, provider):
                 return None
         except Exception:
             return None
@@ -1969,7 +2176,14 @@ class LiteLLM(BaseLLM):
         try:
             response = litellm.completion(**params)
         except Exception as exc:
-            mapped = _mapped_exception(litellm, exc, handling)
+            provider = _provider_or_none(litellm, params)
+            mapped = _mapped_exception(
+                litellm,
+                exc,
+                handling,
+                provider,
+                _key_source(litellm, self._query_params, params, provider),
+            )
             if mapped is not None:
                 raise mapped from exc
             raise
@@ -1985,7 +2199,14 @@ class LiteLLM(BaseLLM):
         try:
             response = await litellm.acompletion(**params)
         except Exception as exc:
-            mapped = _mapped_exception(litellm, exc, handling)
+            provider = _provider_or_none(litellm, params)
+            mapped = _mapped_exception(
+                litellm,
+                exc,
+                handling,
+                provider,
+                _key_source(litellm, self._query_params, params, provider),
+            )
             if mapped is not None:
                 raise mapped from exc
             raise

@@ -1,130 +1,263 @@
-"""The interactive ``jaz`` console — a real Python REPL with conversational sugar.
+"""The interactive ``jaz`` console — an agent to talk to, with a Python session behind it.
 
 After ``pip install jaz-lang`` the ``jaz`` command (registered in ``[project.scripts]``)
-drops the user into a Python console that has ``jaz``/``invoke``/``jprint`` pre-wired,
-plus a **conversational shorthand** for talking to an agent that is much shorter than a
-full ``invoke(...)`` call.
+opens a session in which a line is a prompt for an agent, much shorter than a full
+``jaz.invoke(...)`` call, and ``!`` switches to a Python console that shares the session's
+variables. Nothing is pre-imported: ``import jaz`` as in any Python session.
 
 Design principles (settled with the user)
 -----------------------------------------
-- **It stays a real Python REPL.** The conversational layer is *additive sugar* over a
-  normal ``code.InteractiveConsole`` — arbitrary Python runs, variables persist, ``_``
-  holds the last result, history and tab-completion work. Any line that is not a
-  recognized sigil is passed through **unchanged** as Python (so the console is never
-  ambiguous; there is deliberately no "chat mode" where bare text becomes a prompt).
-- **Sugar = rewrite to ``__jaz_chat__(task=t"...")`` source, reusing the t-string input
-  path.** ``__jaz_chat__`` is a thin console wrapper that forwards to ``invoke`` (threading
-  the conversation history — see below). The interpolation -> text + sibling-input
-  normalization already lives in
-  :func:`jaz._templates.normalize_inputs`: a t-string passed as the ``task`` input is lowered
-  there (``task`` is an ordinary input). Rather than reimplement it, the console
-  rewrites a typed line into literal ``t"..."`` *source* and hands it to the
-  normal console compiler, so ``{var}`` binding, ``:name`` binding-name selection and
-  collision handling are inherited with **zero** duplicated logic. A ``!conversion`` or a
+- **A session has two modes, and starts in the text one.** In text mode (prompt ``>``) a
+  line is a prompt for the agent. ``!`` enters Python mode (prompt ``>>>``), where a line is
+  Python, in a normal ``code.InteractiveConsole``: arbitrary Python runs, variables
+  persist, ``_`` holds the last result, history and tab-completion work. The mode stays
+  until it is switched back.
+- **A sigil line runs directly, and its prompt is a t-string.** The console runs each sigil
+  itself rather than rewriting it into Python source, so nothing is bound in the namespace
+  for the sigils' sake. A prompt's text is evaluated in the namespace as a literal
+  ``t"..."`` and passed to the turn's invoke as the ``task`` input, so ``{var}`` binding,
+  ``:name`` binding-name selection and collision handling come from
+  :func:`jaz._templates.normalize_inputs` with **zero** duplicated logic. A ``!conversion`` or a
   ``:spec`` that is not a valid identifier raises there, so a typed
-  ``> summarize {rate:.0%}`` is an error rather than a formatted value. This is
+  ``summarize {rate:.0%}`` is an error rather than a formatted value. This is
   why the console requires the t-string Python floor (PEP 750 t-strings -> **3.14+**).
-- **Turns remember each other.** Each session keeps two conversation histories: the main
-  ``>``/``<-`` turns (:class:`ConversationHistory`) and the ``%`` helper exchanges
-  (:class:`HelperHistory`). A prompt turn hands the main history to its invoke as the
-  ``conversation_history`` input — carrying the *live* input/result objects of earlier
-  turns, so the agent can inspect a previous result rather than a repr of it — and the
-  ``%`` helper receives text transcripts of both histories.
+- **A session is one conversation, in one Python session.** Every prompt turn continues
+  the conversation of the one before, in the same REPL, which is the session's own
+  namespace: the agent reads the session's variables by name and what it assigns stays,
+  for the user and for its later turns. The Python the user runs between prompts is shown
+  to the agent with the next one, with what it printed. A turn only adds to the
+  conversation, so each query to the model starts with the messages of the one before.
+  ``/clear`` starts a new conversation and keeps the variables.
+- **The user can say something to a turn that is running.** In the full-screen view a
+  prompt entered while a turn runs is a message the agent reads before its next step; any
+  other line entered then is run when the turn ends. The plain console reads no line
+  while a turn runs: there Ctrl-C and a new prompt continue the same conversation.
+- **One agent, which cannot change its own settings.** A prompt turn's agent gets the ``jaz``
+  module as an input, so it can answer questions about jaz and read its source. It and every
+  agent it invokes run in a sandbox open to any import, any attribute and any file except the
+  console's own: its ``open`` refuses to write anything in ``~/.jaz`` and to read
+  ``credentials.json``. ``jaz.configure`` and the credentials store refuse agent code. What
+  the agent can do is ask: ``set_model`` switches the model, through the same code as
+  ``/model``, and ``write_jaz_file`` writes a file in ``~/.jaz`` (its own ``AGENTS.md`` and
+  skills, or the settings), each once the user approves, with the change shown first.
+  Nothing else an agent does asks for approval. The
+  user's own lines are not sandboxed, and a function keeps the rights of whoever defined
+  it: the agent can call a function the user defined, which runs with the user's.
+- **The agent follows the instructions and skills the user keeps for coding agents.** JAZ's
+  own, ``~/.jaz/AGENTS.md`` and ``~/.jaz/skills``, and, once the user says yes to them, those
+  kept for Claude Code, Codex, GitHub Copilot, Cursor and Gemini CLI: an interactive session
+  asks about each it finds that it has not asked about before, and ``/import`` asks again.
+  They are read where they are each time a conversation starts, and their skills and
+  commands are slash commands (:mod:`jaz._console_context`).
 - **No hooks by default.** Bare ``jaz`` enables nothing that requires an external service
   (fixing the Jaeger footgun); tracing/logging/budgets are opt-in CLI flags.
 - **A session with no usable LLM starts with setup, not a traceback.** jaz ships with no
-  model and no key configured, and every sigil — including the ``%`` helper, itself an LLM
-  agent — is an LLM call, so the deterministic :func:`setup_llm` wizard runs first when an
-  interactive session has no working LLM (and is offered by ``%`` whenever its own invoke
-  cannot authenticate). The startup check is presence-only and deliberately cheap — no
-  litellm import, no network — and *fails open*: a setup it cannot classify is assumed
-  working, and a first turn that then fails on setup ends with a recovery pointer at
-  ``setup_llm()`` (:func:`_llm_setup_hint`) instead of a bare provider traceback. Keys,
-  and model switches via :func:`switch_model`, are validated with a live one-token
-  request before anything is kept, so the user is never left on a configuration that
-  fails their next turn.
+  model and no key configured, and every prompt sigil is an LLM call, so an interactive
+  session with no LLM runs ``/login`` then ``/model`` first. The startup check is
+  presence-only and deliberately cheap — no litellm import, no network — and *fails open*:
+  a setup it cannot classify is assumed working. Neither command sends a request to check
+  the key or model, so a first turn that fails on setup ends with a pointer at ``/login`` or
+  ``/model`` (:func:`_llm_setup_hint`) instead of a bare provider traceback.
 - **Config via CLI flags + in-session reconfigure.** Startup flags feed ``jaz.configure``;
   because it is a real console, ``jaz.configure(...)`` also works mid-session. Both are
   per-session; defaults that should outlive the session go in ``~/.jaz/settings.json``
-  (:mod:`jaz._user_settings`), and API keys in ``~/.jaz/credentials.json`` — written from
-  here by :func:`set_credential`, which prompts so the key never reaches the history file.
+  (:mod:`jaz._user_settings`), which ``/model`` writes, and API keys in
+  ``~/.jaz/credentials.json``, which ``/login`` writes — prompting with hidden input so the
+  key never reaches the history file, and asking before it stores the key.
 
-The sigils
-----------
-Each recognized form begins with a token that is illegal as the start of a Python
-statement, so claiming it as sugar can never shadow valid Python:
+What a line is
+--------------
+A ``!`` at the start of a session's line switches from one mode to the other, in both
+directions, and the rest of the line is read in the mode switched to. A script and piped
+input have no modes: there a line is Python unless it is one of the forms below, and a
+prompt's sigil is ``%``. ``-c`` takes one line, which is a prompt unless it is one of them.
+
+Each form begins with a token that is illegal as the start of a Python statement, so
+in Python mode and in a script claiming it can never shadow valid Python. In text mode they
+are what keeps a line from being a prompt:
 
 ===================  ==================================================================
-Typed line           Rewrites to
+Typed line           Does
 ===================  ==================================================================
-``> prompt``         ``__jaz_chat__(task=t"prompt")`` — a *bare expression*, so the stdlib
-                     ``single``-mode displayhook both prints the agent's result and binds
-                     ``_``. The wrapper forwards to ``invoke``, handing the session's
-                     conversation history along as an input and recording the turn into it
-                     (see :func:`_bind_chat`). (Un-annotated omits ``ReturnType`` entirely
-                     -> no return-type contract, any value comes back; NOT
-                     ``ReturnType(None)``, which would force a ``None`` result.)
-``target <- prompt`` ``target = __jaz_chat__(task=t"prompt", _target='target')``
-``t: T <- prompt``   ``t = __jaz_chat__(ReturnType(T), task=t"prompt", _target='t')``
-                     (``T`` eval'd in the ns; ``ReturnType`` adds a class in ``T`` as an
-                     input, so a session-local ``a: Apology <- ...`` is constructible)
-``?expr``            ``jprint(expr)`` — print what an agent is shown for ``expr``.
-``% request``        ``__jaz_settings__("request", globals())`` — a *sandboxed* helper
-                     agent for anything jaz: it answers questions (settings, usage, how jaz
-                     works — it can read the current config and the jaz source) as a printed
-                     ``answer``, and meets action requests (``jaz.configure(...)`` etc.) with
-                     a ``snippet`` run only after the user confirms ``Run this? [y/N]``.
-                     See :func:`jaz_settings`.
+``prompt``           In text mode, and as ``% prompt`` in a script: run one agent turn on
+                     ``t"prompt"``, print the result and bind it to
+                     ``_``: text as text, anything else as a bare expression would be
+                     (see :func:`_show_answer`). The turn continues the session's
+                     conversation, in the session's namespace (see :func:`_bind_chat`).
+                     (Un-annotated sets no return type -> any
+                     value comes back; NOT ``ReturnType(None)``, which would force a
+                     ``None`` result.)
+``!``                Switch between text mode and Python mode. ``!line`` switches and
+                     then reads ``line`` in the new mode. Interactive sessions only.
+``target <- prompt`` Run the turn and bind its result to ``target``.
+``t: T <- prompt``   Same, with ``ReturnType(T)`` (``T`` eval'd in the ns; ``ReturnType``
+                     adds a class in ``T`` as an input, so a session-local
+                     ``a: Apology <- ...`` is constructible)
+``?expr``            Print what an agent is shown for ``expr`` (eval'd in the ns).
+``/login [p]``       Store an API key for provider ``p`` (or check the GitHub Copilot
+                     sign-in), then offer the model menu. ``/logout [p]`` removes the key.
+``/model [id]``      Switch the session's model and save it as the default. Without an
+                     argument, each command offers a menu.
+``/import``          Choose which instructions, skills and commands kept for other coding
+                     agents the agent is given (:mod:`jaz._console_context`).
+``/name [args]``     Run a turn on one of the user's skills or commands, with ``args``
+                     filled in as the tool it was written for fills them in. The
+                     console's own commands win over a skill or command of the same name.
+``/steps``           Print the last turn's steps again. The live display shows them
+                     while the turn runs and contracts them to one line when it ends
+                     (see :class:`ConsoleProgress`).
+``/copy [N]``        Copy the last answer shown to the clipboard, or the ``N``\\ th last.
+                     ``/copy code`` copies the code of the last turn's steps, and ``/copy
+                     steps`` their code with what each showed under it.
+``/clear``           Start a new conversation with the agent. The session's variables
+                     stay.
+``/exit``            End the session, as Ctrl-D does, and as ``exit`` or ``quit`` (with or
+                     without ``()``) does when it is the whole of a line in text mode.
 ===================  ==================================================================
+
+A prompt line ending in ``\\`` continues onto the next line. In a script a bare ``%`` opens
+a multi-line prompt that a blank line closes. Several lines entered at once at a text-mode
+prompt, as a pasted block is, are one prompt whatever the first of them starts with, short
+of a ``!``.
+
+On a terminal, whose line it is shows, in the colours of the JAZ website
+(:mod:`jaz._console_theme`). What the user types is bold: Python in the website's teal, a
+prompt for the agent in its berry with each ``{interpolation}`` in the teal (and the target
+and type before a ``<-``), and a slash command on a pale fill. The prompt before a line is
+in the colour of the line's kind, so ``>`` is the berry and ``>>>`` the teal. An agent's
+text answer is
+under a berry ``●``, indented, with its Markdown rendered (:mod:`jaz._console_markdown`;
+``print(_)`` shows it as it was returned); an error the console reports is red. Setting
+``NO_COLOR`` turns all of that off.
+
+At a terminal the interactive session runs full-screen (:mod:`jaz._console_fullscreen`), where
+the entry is framed at the foot of the screen, a line takes its colours as it is typed, text
+is selected with the mouse and copied when the button is released, and a click on a finished
+turn's steps line expands it in place. ``jaz --plain`` runs it line
+by line in the terminal's own scrollback instead. So do ``--no-progress``, Windows and a dumb
+terminal (``TERM=dumb``), and every run that is not at a terminal.
 
 Known limitations (intentional, v1)
 ------------------------------------
-- **Requires Python 3.14 (PEP 750 t-strings).** Lines are rewritten to literal ``t"..."``
-  source, which only compiles on 3.14+, and binding relies on ``normalize_inputs``. Chosen
+- **Requires Python 3.14 (PEP 750 t-strings).** A prompt is evaluated as a literal ``t"..."``
+  expression, which only compiles on 3.14+, and binding relies on ``normalize_inputs``. Chosen
   deliberately so the console reuses the t-string input path instead of duplicating it;
   installs on 3.12/3.13 cannot ship the console.
 - **``<-`` is collision-*minimized*, not collision-*free*.** ``name <- prompt`` is
   technically valid Python (``name < -prompt``), but never a meaningful bare statement, so
-  the console claims it. ``>`` and ``?`` *are* fully collision-free.
+  the console claims it. ``%``, ``/`` and ``?`` *are* fully collision-free.
+- **In text mode whatever is not another form goes to the agent**, Python typed by mistake
+  included: ``x = 5`` is a prompt there, and a turn. The full-screen view says so in its
+  status row while such a line is typed; the plain console does not. The other way round, a
+  question typed in Python mode is a ``SyntaxError``, with a line under it saying which
+  mode the session is in when the line reads as words.
+- **A prompt cannot start as another form does.** In text mode a line that starts with
+  ``?`` or ``/`` is an inspection or a command (unless the first word after ``/`` has
+  another ``/`` in it, which makes it a path), one that starts with ``!`` switches the mode,
+  and ``word <-`` or ``word: … <-`` at its start is a capture. Start such a prompt with
+  another word.
+- **The plain console tells a pasted block from typed lines only by their being there
+  already.** After a text-mode line is read, every line that is waiting on the terminal
+  is taken as more of it, and the whole as one prompt, which also joins two lines typed
+  ahead while a turn ran. A pasted last line with no line break at its end is left typed at the next prompt.
+  Braces in what is pasted are interpolations there, as typed ones are; the full-screen view
+  passes a paste's braces on as text.
 - **The sigil forms are console-only.** They are not valid Python and do not work in a
-  ``.py`` file; the portable form is plain ``invoke(task=t"...")`` / ``jprint(...)``.
-- **Literal braces in prose must be doubled.** The rewritten body is a t-string, so ``{``
-  and ``}`` mean interpolation. Brace-bearing prose therefore lowers to broken source:
-  ``> explain {} in Python`` becomes an empty interpolation, and ``> what does {x} do``
+  ``.py`` file. There a prompt is ``jaz.invoke(task=t"...")``, which runs an agent of its
+  own each time: it has no session, and so no conversation or variables to continue.
+- **Literal braces in prose must be doubled.** A prompt's text is a t-string, so ``{`` and
+  ``}`` mean interpolation. Brace-bearing prose therefore becomes a broken t-string:
+  ``explain {} in Python`` becomes an empty interpolation, and ``what does {x} do``
   quietly binds ``x`` as an input the user never meant. Escape literal braces by doubling
   them (``{{``/``}}``). This is inherent to reusing the t-string path — but a lone/empty
   brace that *would* raise a ``SyntaxError`` is now caught and re-raised as a clean
   ``SyntaxError`` (naming the unpaired or empty brace, plus one-line recovery guidance)
-  instead of a raw traceback from the synthesized t-string (:func:`_tstring_brace_error`); the
+  instead of the raw t-string error (:func:`_tstring_brace_error`); the
   ``{x}``-binds-an-unintended-input case is valid syntax and so stays a documented surprise.
 - **Double quotes inside ``{...}`` interpolations are not supported by the sugar.** The
-  rewrite escapes ``"`` so the synthesized ``t"..."`` literal stays well-formed, which also
+  console escapes ``"`` so the prompt's ``t"..."`` literal stays well-formed, which also
   escapes quotes *inside* an interpolation expression. Use single quotes inside ``{...}``
-  (``{d['k']}``) or drop to explicit ``invoke(task=t"...")`` for the rare double-quote case.
-- **``conversation_history`` is claimed on prompt turns.** Once the session has a turn, the
-  prompt sigils pass the history to the agent under that input name, so interpolating a
-  variable spelled ``{conversation_history}`` in a prompt collides with it — which raises
-  ``ValueError`` (the explicit-kwarg-vs-interpolation same-name conflict ``normalize_task``
-  rejects), rather than silently shadowing either binding.
+  (``{d['k']}``), or assign the value to a variable first for the rare double-quote case.
+- **What the console gives the agent goes by names of the console's own.** Among them:
+  the request, as ``task``; what happened in the session since the agent's last step, as
+  ``user_activity``; with the first prompt of a conversation, the ``jaz`` module, the
+  settings functions (``set_model``) and a ``console_session`` note on the session; where
+  answers are shown on a terminal that takes styles, a ``console_display`` note that says
+  their text is rendered as Markdown; and for a capture's turn, a ``console_capture``
+  note that its result is bound and not shown. These are bound for the
+  agent alone and are not variables of the session; a variable the user or the agent
+  gives one of the names shadows it for the agent, in every later turn too. The agent is
+  asked not to assign them, and nothing stops it. Interpolating a variable spelled like
+  one of them (``{jaz}``) is reported as an error that names the ``:`` slot as the way to
+  pass it under another name (``{jaz:my_jaz}``).
+- **A conversation only grows.** Every step of every turn and every statement the user
+  ran stays in it, so each query costs more than the last, and a session long enough
+  outgrows the model's context window, where its queries fail. ``/clear`` is the way
+  out; nothing compacts a conversation.
+- **No variable is protected from the agent.** It may rebind or delete any of them, and
+  every name its steps assign stays in the session. ``{expr:name}`` binds ``name`` in the
+  session too.
+- **What the agent is shown of the user's Python is what the statement wrote through**
+  ``sys.stdout`` **and** ``sys.stderr``, which are stand-ins for the length of the
+  statement: its output, the value it echoed, its traceback. A child process's output
+  is not shown, nor is a statement that did not compile. Each statement's output is cut
+  to what the agent is shown of a step's, and of more than 200,000 characters between two
+  prompts the oldest statements are left out. A line that calls ``jaz.invoke`` itself runs
+  an agent of its own, outside the conversation.
+- **A message sent mid-turn is read at the agent's next step**, so a step that runs for
+  minutes is not cut short by it: Ctrl-C does that. One that comes after the agent's last
+  step is run as the next prompt, with its braces as text.
+- **The agent's REPL is described to it as any invoke's is**, as a session that ``return``
+  ends and that answers its first message; ``console_session`` tells it how to read that
+  here. The description is the conversation's first turn's, and so are the builtins the
+  agent's code runs with: a change to the session's REPL settings may not reach the
+  agent's own turns before ``/clear``.
+- **A session whose REPL is a subclass of** :class:`~jaz.repl.PythonREPL` **keeps its
+  settings for the agent's own turns, and not what the subclass overrides**: those turns
+  run in the console's own REPL class, which is what puts them in the session's namespace.
 - **One-shot mode has no live variables.** ``jaz -c "...{x}"`` has no session namespace,
   so ``{x}`` resolves to an undefined name (interpolation is effectively disabled there).
 - **Piped stdin is a *script*, not a prompt.** ``cat script.jaz | jaz`` runs line-by-line
   exactly like ``jaz script.jaz`` (sigils per line; non-sigil lines run as Python). So a
   bare ``echo "capital of France" | jaz`` is a Python ``SyntaxError``, not an agent turn —
   use ``jaz -c "capital of France"`` to send one ad-hoc line to the agent.
-- **``%`` is single-line and verbatim.** The settings request has no ``\\``-continuation or
-  block form, and no ``{var}`` interpolation — the text after ``%`` is passed to the helper
-  as-is (a plain ``str``, not a t-string; that is also why the ``%`` path, unlike the prompt
-  sigils, compiles on any interpreter). With stdin not a tty there is nobody to answer the
-  confirmation, so a ``%`` request that comes back as a *snippet* prints it but never runs
-  it; a request answered in plain language needs no confirmation and prints normally.
-  Consequence: whether a given ``%`` line in a script raises (snippet) or exits 0 (answer)
-  is the helper model's per-run choice, so the same ``%`` line's exit code is not guaranteed
-  reproducible across runs — see :func:`jaz_settings` for why that trade is accepted.
+- **The agent's limits are rules inside one process, not an operating-system boundary.**
+  They stop what an agent writes naturally, not code built to get around them. The agent is
+  told which files it may not read or write, and the ``open`` builtin refuses them as they
+  are spelled: another route to the filesystem (``os.open``, a subprocess) is not checked,
+  which is the limit :class:`~jaz.repl.PythonREPL` documents for every path rule, and on a
+  case-insensitive filesystem neither is another capitalisation of the name.
+  ``jaz.configure`` and the credentials store refuse a call written in the agent's code, and
+  not one that reaches them through another function, jaz's private modules included.
+- **What the agent's code left holding** ``invoke`` **still works once its turn has
+  ended**: a function it defined that calls it, run from a line of the user's, or a thread
+  it started. The sub-agent that starts is the last turn's, and runs under the session's
+  own REPL settings and not in the console's sandbox, so it has neither the sandbox's
+  open imports and files nor its refusal of the console's own files.
+- **Approving a model switch needs a terminal, and an answer within the step's time limit.**
+  ``set_model`` asks on stdin when it is a terminal, else on ``/dev/tty``, and refuses when
+  there is neither (CI, cron). It asks while the agent's step is running, so an answer that
+  comes later than the session's ``exec_timeout`` (30 s by default) is too late: the step
+  fails, and on a POSIX system nothing is changed.
+- **In the plain console a typed line is coloured by the mode, not by what it is**: in text
+  mode it is the agent's colour, a command or a ``!`` line included. Colouring a line by
+  what it is, as it is typed, is the full-screen view's.
+- **``/copy`` and the full-screen view's copies need a way to the clipboard**: ``pbcopy``
+  on macOS, ``wl-copy`` or ``xclip`` on Linux, or a terminal that takes an OSC 52 sequence,
+  which is what is used over SSH and which a terminal does not confirm. Inside tmux that
+  sequence is refused unless tmux's ``set-clipboard`` option is ``on``. Only answers that
+  were shown are kept to copy, the last fifty.
+- **Slash commands that prompt need stdin to be a terminal.** ``/login`` prompts for a key
+  unless the provider's key is exported or the provider is GitHub Copilot, and ``/login``,
+  ``/model`` or ``/logout`` without an argument offer a menu. A script names the model
+  (``/model openai/gpt-5-mini``) and supplies keys through the provider's environment
+  variable (``OPENAI_API_KEY``).
 """
 
 # The design doc behind the principles above is on PR #476, which was never merged, so the PR
-# is where that rationale lives.
+# is where that rationale lives. The calls behind the session's one conversation are above
+# `_AGENT_ONLY`. That nothing compacts a conversation is TODO(#1253), and whether the thread
+# under it becomes public API is #1916.
 #
 # Why a console module rather than the one-off `examples/interactive_repl.py` it grew out of: that
 # script has no console-script entry point (so `jaz` is not on PATH), unconditionally enters
@@ -138,45 +271,65 @@ Known limitations (intentional, v1)
 from __future__ import annotations
 
 import argparse
+import ast
 import asyncio
 import atexit
+import base64
+import builtins
 import code
 import difflib
+import functools
 import getpass
 import importlib
 import inspect
+import io
 import json
+import logging
+import math
 import os
 import random
 import re
+import shutil
+import subprocess
 import sys
+import textwrap
 import threading
 import time
 import traceback
+import unicodedata
 import warnings
-from collections.abc import Mapping, Sequence
-from contextlib import ExitStack
+from collections import deque
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from enum import Enum
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Literal, TextIO
+from typing import TYPE_CHECKING, Any, TextIO, cast
 
 import jaz
-from jaz._paths import ensure_config_dir
+from jaz._paths import config_dir, ensure_config_dir
 from jaz._string_utils import abbreviate_string
 
 # ReturnType comes from jaz.hooks, its public home and the only spelling that resolves:
 # `jaz.ReturnType` is absent from jaz.__all__ and no longer exists as an attribute.
-from jaz.credentials import resolve_credential
+from jaz.credentials import credentials_path, resolve_credential
 from jaz.exceptions import (
     AuthenticationError,
     BadRequestError,
+    LLMError,
     NotFoundError,
 )
 from jaz.hooks import Hook, ReturnType
+from jaz.hooks.effects import AddMessages
 
-from ._config import _authored_settings
+from . import _console_context, _console_header
+from . import _console_theme as theme
+from ._config import _authored_settings, _settings_for_block
+from ._console_markdown import render as _render_markdown
 from ._instantiate import build_config
+from ._invoke import _thread_invoke
+from ._templates import normalize_inputs
+from ._thread import Thread
 from ._user_settings import (
     SETTINGS_RECOVERY_HINT,
     load_user_settings,
@@ -185,13 +338,15 @@ from ._user_settings import (
 from ._value_rendering import render_value
 from .llm import LiteLLM, SGLangLLM
 from .llm._copilot import GitHubCopilotLLM
-from .llm._exceptions import REDIRECT_LOOP_HINT
+from .llm._exceptions import CONSOLE_POINTER, REDIRECT_LOOP_HINT
 from .protocol._code_only import CodeOnlyProtocol
-from .repl._python_repl import DEFAULT_ALLOWED_ATTRIBUTES, PythonREPL
+from .repl._exec_guards import REPLTimeoutError
+from .repl._python_repl import PythonREPL, PythonREPLState
 
 if TYPE_CHECKING:
     from jaz.hooks.effects import Effect
     from jaz.hooks.events import (
+        InvokeEnter,
         InvokeExit,
         LLMQueryEnter,
         LLMQueryExit,
@@ -200,6 +355,8 @@ if TYPE_CHECKING:
         REPLExecExit,
     )
 
+    from ._console_fullscreen import FullscreenUI
+
 # A ``target [: T] <- prompt`` capture line. ``target`` must be a bare identifier; an
 # optional ``: T`` annotation becomes the return type (a leading ``ReturnType(T)`` hook). We
 # intentionally require the ``<-`` arrow (not ``=``): the user asked for a token "clearly not
@@ -207,7 +364,8 @@ if TYPE_CHECKING:
 # collision/overloading". ``=`` would silently shadow real assignment and ``<=`` is a valid
 # comparison, whereas ``name <- prompt`` only parses in Python as ``name < -prompt`` (a
 # discarded boolean), which is never written as a bare statement.
-_CAPTURE_RE = re.compile(r"^\s*([A-Za-z_]\w*)\s*(?::\s*(.+?))?\s*<-\s*(.+)$")
+_CAPTURE_HEAD = r"^\s*([A-Za-z_]\w*)\s*(?::\s*(.+?))?\s*<-"
+_CAPTURE_RE = re.compile(_CAPTURE_HEAD + r"\s*(.+)$")
 
 
 # ---------------------------------------------------------------------------
@@ -216,9 +374,8 @@ _CAPTURE_RE = re.compile(r"^\s*([A-Za-z_]\w*)\s*(?::\s*(.+?))?\s*<-\s*(.+)$")
 def jprint(value: object) -> None:
     """Print what an agent would be shown for ``value``.
 
-    Backs the ``?expr`` inspect sugar (and is pre-wired into the console namespace by
-    :func:`build_namespace`). Note that ``?expr`` *evaluates* the expression first —
-    ``?setup_llm`` shows the function, while ``?setup_llm()`` calls it and shows whatever it
+    Backs the ``?expr`` inspect sugar. Note that ``?expr`` *evaluates* the expression
+    first — ``?f`` shows the function, while ``?f(1)`` calls it and shows whatever it
     returned.
     """
     # `?expr` mirrors the agent's view exactly, by calling the same renderer the prompt
@@ -231,8 +388,8 @@ def jprint(value: object) -> None:
     # so an invoke can name the failing input (`InputRenderError`). That is the right answer for
     # a program and the wrong shape for a console: `?expr` is someone poking at a value, often
     # one they are inspecting BECAUSE it is broken, and the error alone beats ~15 frames of jaz
-    # internals. It is only a shape fix: `runcode` already catches `BaseException`, so the
-    # session survives either way.
+    # internals. It is only a shape fix: the console runs `?` under `JazConsole._guarded`, which
+    # catches `BaseException`, so the session survives either way.
     #
     # Any `Exception`, matching what an invoke wraps, so `?expr` reports exactly the failures
     # an invoke would; the type is printed because the cause could be the value's own code or
@@ -255,200 +412,439 @@ def jprint(value: object) -> None:
 
 
 # ---------------------------------------------------------------------------
-# Conversation history: what earlier turns asked and returned, for later turns
+# The session's thread: one REPL and one conversation for the agent and the user
 # ---------------------------------------------------------------------------
-# The console's turns had no memory of each other: every `>` and every `%` was a fresh,
-# stateless invoke, so `> how do hooks work` followed by `> what do you mean by "events"?`
-# reached an agent that had never seen the answer being asked about (observed live). The
-# *session* owns the memory, not the agents: build_namespace() creates one
-# ConversationHistory for the `>`/`<-` turns and one HelperHistory for the `%` exchanges.
-# A prompt turn passes the main history to its invoke as the `conversation_history` input;
-# the `%` helper receives TEXT transcripts of both — main history for the helper too, so a
-# `%` question can refer to what the main agent did ("why did that turn error?") — because
-# its sandbox keeps inputs strings-only (see _propose_settings_response). Main turns link
-# the LIVE input/result objects rather than reprs (user's call, over a capped-repr-only
-# history): a follow-up about "the dataframe from before" lets the agent inspect the actual
-# object, with the transcript's truncated reprs serving only as the index into them.
+# Executive calls (user, 2026-11-25), on a console whose every prompt was a fresh, stateless
+# invoke: its agent saw the session's variables only where a prompt interpolated them, could
+# hand back nothing but its return value, and never saw the Python the user ran.
+#
+# - "the entire main 'thread' is one repl session. in other words, both main agent steps and
+#   user python inputs/outputs append to the main agent thread", and "the user can append
+#   user messages mid agent turn if they need to 'steer' the agent. This should mean that
+#   caching is not broken within the main thread since we are only appending."
+# - The Python the user ran reaches the agent labelled as the user's ("Labelled"), chosen
+#   over recording it as if the agent had written the code and read its output.
+# - The user's lines stay unrestricted while the agent's keep the console's sandbox
+#   ("accept"), and with that the agent can call a function the user defined, which runs
+#   with the user's rights.
+# - No variable is protected from the agent ("confirm clutter accepted"): it may rebind or
+#   delete any of them, and every name its steps assign stays in the session.
+# - A message sent mid-turn reaches the agent "at next step boundary", chosen over
+#   cancelling the model call in flight.
+# - The plain console, which reads no line while a turn runs, is steered by Ctrl-C and a
+#   new prompt ("what you recommend"); the thread keeps what the interrupted turn did.
+# - "Yes add clear", for `/clear`, which starts a new thread and keeps the variables. And
+#   "modify main agent prompt instructions that if a task is likely to take more than 10
+#   turns, hand it to sub invoke. this will reduce context rot" (`_CONSOLE_SESSION`, which
+#   reads "turns" as the agent's steps: an interpretation, not the user's wording).
+# - 2026-11-26: the agent is asked, in `_CONSOLE_SESSION`, not to assign a name the console
+#   gives it ("yes go with option A"). A step that assigns `task` leaves a session variable
+#   that hides the console's `task` in every later turn, where the request's message is
+#   still right and the variable is stale. Chosen over refusing such an assignment for the
+#   agent's code, which would guard a namespace the call above left unguarded, and over
+#   leaving it a documented limitation. Nothing enforces the sentence.
+#
+# Implementation choices, not decided by the user:
+#
+# - Each prompt is still an invoke of its own, which continues a `jaz._thread.Thread`: the
+#   thread's module comment has what that was chosen over.
+# - The session has one namespace dict, the console's. Its `__builtins__` is the sandbox's
+#   dict while a turn runs and what it was otherwise (`_Session.agent_builtins`), so each
+#   side's code resolves builtins through its own; a function keeps the ones it was defined
+#   under whoever calls it (observed: found by running a function defined under each dict
+#   from code run under the other, CPython 3.13.5 and 3.14.7; pinned by
+#   `test_a_function_keeps_the_builtins_of_the_side_that_defined_it`). Two dicts kept in
+#   step at each boundary were the alternative: a function would then read the other
+#   side's variables as they were at the last boundary.
+# - What the console itself gives the agent (`_AGENT_ONLY`) is bound beside the agent's
+#   builtins and not in the namespace, so the user's Python does not find a `task` or a
+#   `jaz` it never bound, and a variable of the user's with one of those names is left
+#   alone.
+# - The user's Python is handed over at the next prompt, as one input, and not line by
+#   line as it runs: nothing is sent to the model in between either way.
+# - A message that comes after the agent's last step is the next prompt.
 
-# Per-object repr budget in rendered transcripts. A transcript rides into invokes as (part
-# of) an ordinary input, so an unbounded repr of one large result would eat the per-input
-# truncation budget (whose cut lands mid-document). The cap bounds only the *rendering*:
-# main-turn agents hold the live objects and inspect past it.
-# TODO(#1253): this caps per-value size, not the number of turns — the transcript re-renders
-# every turn (per-turn prompt cost grows with session length) and pins every past input/result
-# object alive for the session. Deferred: window to the last N turns or a total-size budget.
-_HISTORY_VALUE_CAP = 500
+#: The names the console binds for the agent: its request, what the user did, and what the
+#: console tells and lends it.
+_AGENT_ONLY = frozenset(
+    {
+        "task",
+        "user_activity",
+        "console_session",
+        "console_display",
+        "console_capture",
+        "console_instructions",
+        "console_skills",
+        "jaz",
+        "set_model",
+        "model_choices",
+        "write_jaz_file",
+    }
+)
 
-# Budget for one helper answer/snippet in the `%` transcript: prose answers run longer than
-# reprs, and a follow-up usually targets their content, so they get more room.
-_HISTORY_TEXT_CAP = 4000
+# Told once, with the first prompt of a thread. The REPL's own description, which the
+# session shares with every other invoke, speaks of one request and of a `return` that ends
+# the session, so this says how to read it here.
+_CONSOLE_SESSION = (
+    "You are the agent of a console session, and this conversation lasts the whole "
+    "session. Each request of the user's arrives as a new `task`; where the REPL "
+    "specification speaks of the first user message, read the latest `task`. `return` ends "
+    "your turn, not the session: what you return is shown to the user as your answer, and "
+    "the REPL and this conversation go on with their next request.\n\n"
+    "Your REPL is the user's own Python session. Its variables are theirs as much as "
+    "yours: use them by name, and what you assign stays, for them and for your later "
+    "turns. `user_activity`, when it is given, is the Python they ran since your last "
+    "step. If they send a message while you work, it reaches you before your next step. "
+    "Do not assign a name you are given as an input (`task`, `user_activity`, `jaz`): a "
+    "variable of that name would hide what the console gives you under it in every "
+    "later turn.\n\n"
+    "Every step you take stays in this conversation. When a request is likely to take you "
+    "more than 10 steps, hand it to a sub-invoke with `invoke`, when you have it: pass the "
+    "instructions and the variables it needs, since a sub-invoke sees none of this session "
+    "otherwise, and work from what it returns."
+)
 
-# The empty-transcript texts, shared by the transcript renderers, the
-# _propose_settings_response defaults, and jaz_settings' missing-history fallback so the
-# three can't drift into distinguishable spellings of "nothing yet".
-_NO_MAIN_TURNS = "(no conversation yet)"
-_NO_HELPER_TURNS = "(no % exchanges yet)"
+# Given in place of `console_instructions` or `console_skills` on the turn after `/import`
+# stopped using every one, since the ones given earlier are still in the conversation.
+_CONTEXT_DROPPED = (
+    "The user no longer uses any of the {what} given earlier in this conversation: "
+    "disregard them."
+)
+
+# What opens a `console_instructions` or `console_skills` given again after `/import`
+# changed it, since the one given earlier is still in the conversation.
+_CONTEXT_REPLACED = (
+    "This replaces the `{name}` given earlier in this conversation: where they differ, "
+    "follow this one."
+)
+
+_CONSOLE_CAPTURE = (
+    "The user is capturing this turn's result: what you return is bound to `{target}` in "
+    "this REPL and is not shown, so return the value itself and not text about it."
+)
+
+_ACTIVITY_LEAD = (
+    "What happened in this REPL since your last step, or since the session began. Lines "
+    "after `>>>` are Python the user ran, with what it printed under them."
+)
+
+# What a message sent mid-turn is wrapped in: it follows the output of the agent's last
+# step, another user message, and must not read as more of that output.
+_STEER_MESSAGE = (
+    "<user_message>\n{text}\n</user_message>\n"
+    "The user sent this message while you were working. Take it into account from your "
+    "next step on."
+)
+
+#: The most of one statement's output that is kept for the agent when the session's
+#: protocol does not say (:func:`_output_cap`).
+_OUTPUT_CAP = 50_000
+
+#: The most that is kept, in characters, of what happened between two prompts.
+_ACTIVITY_KEPT = 4 * _OUTPUT_CAP
+
+_ACTIVITY_DROPPED = "[Earlier lines are left out.]"
+
+_ABSENT = object()
 
 
-def _capped_repr(value: object) -> str:
-    """``repr(value)`` bounded to ``_HISTORY_VALUE_CAP``, with a visible omission marker."""
-    text, _ = abbreviate_string(repr(value), _HISTORY_VALUE_CAP)
-    return text
+def _output_cap() -> int:
+    """How much of what one of the user's statements printed is kept for the agent: what
+    the session's protocol keeps of a step's output."""
+    try:
+        cap = getattr(jaz.get_config().protocol, "max_repl_output_length", None)
+    except Exception:  # noqa: BLE001 - a session with no model set up has no config yet
+        cap = None
+    return cap if isinstance(cap, int) and cap > 0 else _OUTPUT_CAP
 
 
-@dataclass
-class ConversationTurn:
-    """One completed ``>``/``<-`` turn: what the user asked, with the live objects involved.
+class _Tee:
+    """A stream that also copies what is written to it into ``copy``, until
+    :meth:`stop_copying`; anything else asked of it is asked of the stream."""
 
-    ``prompt`` is the text as typed (interpolations kept as ``{expr}``), ``inputs`` maps
-    each interpolated expression to the object that was passed in, and ``result`` is the
-    object the agent returned — or the exception it raised, when ``error`` is true.
-    ``target`` is the console variable a ``target <- ...`` capture bound, if any.
+    def __init__(self, stream: TextIO, copy: TextIO) -> None:
+        self._stream = stream
+        self._copy: TextIO | None = copy
+
+    def stop_copying(self) -> None:
+        """Only pass on what is written from now on."""
+        # For whatever kept a reference past the statement this stood in for (a logging
+        # handler made in it): its writes still reach the stream, and no copy grows.
+        self._copy = None
+
+    def write(self, text: str) -> int:
+        if self._copy is not None:
+            self._copy.write(text)
+        return self._stream.write(text)
+
+    def writelines(self, lines: Iterable[str]) -> None:
+        # Its own method: left to `__getattr__` it would be the stream's, which writes
+        # past the copy.
+        for line in lines:
+            self.write(line)
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._stream, name)
+
+
+class _Session:
+    """What the prompt turns of one console share: the agent's thread, the namespace it
+    runs in, what happened since its last step, and what the user says while it works.
+
+    Args:
+        namespace: The console's namespace, which is the agent's REPL namespace too.
     """
 
-    prompt: str
-    inputs: dict[str, Any]
-    result: Any
-    target: str | None = None
-    error: bool = False
+    def __init__(self, namespace: dict[str, Any]) -> None:
+        self.namespace = namespace
+        self.thread = Thread()
+        self._activity: list[str] = []
+        self._activity_dropped = False
+        # Said mid-turn and not yet read by the agent, and said too late for the turn. The
+        # view's thread writes the first while the session's reads it.
+        self._said: list[str] = []
+        self._unheard: list[str] = []
+        self._lock = threading.Lock()
+        self._turn_running = False
+        # What the user's instructions, skills and commands give the agent, read when a
+        # thread opens and again after `/import` changes what is used.
+        self._context: _console_context.Context | None = None
+        self.context_changed = False
+        # Each of `console_instructions` and `console_skills` this thread has been given,
+        # with its text, and the problems last said about the files.
+        self.given_context: dict[str, str] = {}
+        self._problems_said: set[str] = set()
+
+    def clear(self) -> None:
+        """Start a new thread. The namespace and its variables are kept."""
+        self.thread = Thread()
+        self._activity.clear()
+        self._activity_dropped = False
+        self.given_context = {}
+
+    # -- the user's instructions, skills and commands ---------------------------------
+    @property
+    def context(self) -> _console_context.Context:
+        """The instructions, skills and commands in use, read on first use and kept until
+        :meth:`reload_context`."""
+        if self._context is None:
+            self.reload_context()
+        assert self._context is not None
+        return self._context
+
+    @property
+    def loaded_context(self) -> _console_context.Context | None:
+        """The instructions, skills and commands last read, or ``None`` before the first
+        read. Reading this reads no file."""
+        return self._context
+
+    def reload_context(self) -> _console_context.Context:
+        """Read the instructions, skills and commands in use again, and return them. What
+        cannot be read is said on stderr, once while it stays the same."""
+        context = self._context = _console_context.load()
+        for problem in context.problems:
+            if problem not in self._problems_said:
+                print(f"jaz: {problem}", file=sys.stderr)
+        self._problems_said = set(context.problems)
+        return context
+
+    # -- what happened since the agent's last step ------------------------------------
+    def note(self, text: str) -> None:
+        """Have the agent told ``text`` with the next prompt. Of more than
+        ``_ACTIVITY_KEPT`` characters noted between two prompts, the oldest notes are
+        dropped, and the agent is told that some were."""
+        # A session may run Python for hours and never ask the agent anything, and the
+        # agent is shown no more of an input than its protocol keeps anyway.
+        self._activity.append(text)
+        while (
+            len(self._activity) > 1 and sum(map(len, self._activity)) > _ACTIVITY_KEPT
+        ):
+            del self._activity[0]
+            self._activity_dropped = True
+
+    def note_python(self, source: str, output: str) -> None:
+        """Have the agent shown, with the next prompt, a statement the user ran and what
+        it printed."""
+        first, *rest = source.strip("\n").split("\n")
+        shown = "\n".join([f">>> {first}", *(f"... {line}" for line in rest)])
+        printed, _ = abbreviate_string(output.rstrip("\n"), _output_cap())
+        self.note(f"{shown}\n{printed}" if printed else shown)
+
+    def take_activity(self) -> str | None:
+        """What was noted since it was last taken, as the text the agent is given, or
+        ``None`` for nothing."""
+        if not self._activity:
+            return None
+        dropped = [_ACTIVITY_DROPPED] if self._activity_dropped else []
+        text = "\n".join([_ACTIVITY_LEAD, "", *dropped, *self._activity])
+        self._activity.clear()
+        self._activity_dropped = False
+        return text
+
+    def put_back(self, activity: str | None) -> None:
+        """Note again what :meth:`take_activity` gave and no turn delivered."""
+        if activity is not None:
+            self._activity.insert(0, activity.removeprefix(f"{_ACTIVITY_LEAD}\n\n"))
+
+    # -- what the user says while a turn runs -----------------------------------------
+    @property
+    def is_turn_running(self) -> bool:
+        """Whether a prompt turn is running, so that :meth:`steer` would take a message."""
+        return self._turn_running
+
+    def begin_turn(self) -> None:
+        with self._lock:
+            self._turn_running = True
+
+    def end_turn(self) -> list[str]:
+        """End the turn, and return what was said during it that the agent never read."""
+        with self._lock:
+            self._turn_running = False
+            said, self._said = self._said, []
+        return said
+
+    def steer(self, text: str) -> bool:
+        """Say ``text`` to the agent of the running turn, which reads it before its next
+        step. Returns ``False``, and says nothing, when no turn is running. Safe from any
+        thread."""
+        with self._lock:
+            if not self._turn_running:
+                return False
+            self._said.append(text)
+            return True
+
+    def take_said(self) -> list[str]:
+        """What was said and not yet read, for the agent to read now."""
+        with self._lock:
+            said, self._said = self._said, []
+        return said
+
+    def leave_unheard(self, said: list[str]) -> None:
+        """Keep ``said``, which came after the agent's last step, to be the next prompt."""
+        self._unheard.extend(said)
+
+    def take_unheard(self) -> list[str]:
+        """What :meth:`leave_unheard` kept, taken."""
+        unheard, self._unheard = self._unheard, []
+        return unheard
+
+    # -- whose builtins the namespace resolves ----------------------------------------
+    @contextmanager
+    def agent_builtins(self) -> Iterator[None]:
+        """Have the namespace resolve builtins through the thread's sandbox for the block,
+        as the agent's code must, and through what it resolved them with before
+        afterwards."""
+        namespace = self.namespace
+        before = namespace.get("__builtins__", _ABSENT)
+        state = self.thread.state
+        # A thread no invoke has opened has no state yet: `_SessionREPL.initialize` puts
+        # the sandbox in place when the turn builds one.
+        if isinstance(state, PythonREPLState):
+            namespace["__builtins__"] = state.sandbox_builtins
+        try:
+            yield
+        finally:
+            if before is _ABSENT:
+                namespace.pop("__builtins__", None)
+            else:
+                namespace["__builtins__"] = before
 
 
-class ConversationHistory:
-    """The session's ``>``/``<-`` turns, oldest first — a sequence of
-    :class:`ConversationTurn`, indexable like a list.
+class _SessionREPL(PythonREPL):
+    """The REPL of a session's thread: the agent's code runs in the session's own
+    namespace, and may assign and delete any variable there.
 
-    Once it has a turn, every prompt turn's invoke receives it as the
-    ``conversation_history`` input: it renders as a truncated transcript in the prompt and
-    binds as this live object in the agent's REPL, so the agent can inspect a previous
-    turn's actual inputs/result rather than a repr.
+    Args:
+        namespace: The session's namespace, which becomes the REPL state's globals.
+        **settings: :class:`~jaz.repl.PythonREPL`'s own.
     """
 
-    def __init__(self) -> None:
-        self.turns: list[ConversationTurn] = []
+    # The only REPL that keeps something of one session, where `PythonREPL` is a template
+    # any number of invokes share. So it is given to the session's own invoke alone, as a
+    # local `ConfigOverride` (`_bind_chat`), and is never the session's configured REPL,
+    # which sub-invokes read.
 
-    def record(
+    def __init__(self, namespace: dict[str, Any], **settings: Any) -> None:
+        super().__init__(**settings)
+        self._namespace = namespace
+
+    @classmethod
+    def over(cls, repl: PythonREPL, namespace: dict[str, Any]) -> _SessionREPL:
+        """One with ``repl``'s settings, for ``namespace``."""
+        settings = {
+            name: getattr(repl, name)
+            for name in inspect.signature(PythonREPL.__init__).parameters
+            if name != "self"
+        }
+        return cls(namespace, **settings)
+
+    def initialize(
         self,
-        prompt: str,
-        inputs: dict[str, Any],
-        result: Any,
-        *,
-        target: str | None = None,
-        error: bool = False,
+        inputs: dict[str, object],
+        subinvoke: Callable[..., object] | None,
+        session_id: str = "",
+        repl_history_withheld: bool = False,
+    ) -> PythonREPLState:
+        # Built with no inputs, so that none is guarded against the agent's code, and
+        # then re-seated on the session's namespace.
+        built = super().initialize({}, subinvoke, session_id, repl_history_withheld)
+        state = PythonREPLState(
+            exec_globals=self._namespace,
+            session_id=built.session_id,
+            sandbox_builtins=built.sandbox_builtins,
+            repl_history=built.repl_history,
+        )
+        self._namespace["__builtins__"] = state.sandbox_builtins
+        self.add_to_namespace(state, inputs)
+        return state
+
+    def add_to_namespace(
+        self, state: PythonREPLState, entries: dict[str, object]
     ) -> None:
-        """Append one completed (or raised — ``error=True``) turn."""
-        self.turns.append(ConversationTurn(prompt, inputs, result, target, error))
+        if "__builtins__" in entries:
+            super().add_to_namespace(state, entries)  # refuses it
+        for name, value in entries.items():
+            if name in _AGENT_ONLY:
+                state.sandbox_builtins[name] = value
+            else:
+                # Over whatever holds the name: the session's variables are nobody's to
+                # guard, and a prompt that binds `{expr:name}` asked for the name.
+                state.exec_globals[name] = value
 
-    def __len__(self) -> int:
-        return len(self.turns)
-
-    def __getitem__(self, index: int | slice) -> Any:
-        return self.turns[index]
-
-    def __iter__(self) -> Any:
-        return iter(self.turns)
-
-    def transcript(self) -> str:
-        """A plain-text rendering with per-object reprs capped.
-
-        The strings-only form handed to the ``%`` helper, and the body of the text
-        this object renders in a main turn's prompt.
-        """
-        if not self.turns:
-            return _NO_MAIN_TURNS
-        lines: list[str] = []
-        for number, turn in enumerate(self.turns, 1):
-            # Reconstruct the line as the user typed it (`> ...` / `target <- ...`), so the
-            # transcript reads as the session the user remembers having.
-            typed = (
-                f"{turn.target} <- {turn.prompt}" if turn.target else f"> {turn.prompt}"
-            )
-            lines.append(f"[{number}] {typed}")
-            for name, value in turn.inputs.items():
-                lines.append(f"    input {name} = {_capped_repr(value)}")
-            label = "raised" if turn.error else "result"
-            lines.append(f"    {label}: {_capped_repr(turn.result)}")
-        return "\n".join(lines)
-
-    # The transcript doubles as the repr so an agent (or user) that just evaluates/prints
-    # the object sees the conversation, not `<ConversationHistory object at 0x...>`.
-    def __repr__(self) -> str:
-        return self.transcript()
-
-    # `__str__` and `__repr__` deliberately differ: `__str__` is the prompt text, because the
-    # renderer falls through to `str(value)`, and `__repr__` stays the bare transcript so
-    # evaluating the object in a REPL shows the conversation without the agent-facing preamble.
-    #
-    # The gap that leaves: `str()`, `print()` and f-strings carry the preamble too, so an agent
-    # that prints this object repeats guidance its prompt already gave. Keeping the preamble out
-    # of `__str__` is what `__desc__` provided. Interim, not a settled decision: this is the
-    # simplest change that kept the prompt byte-identical when the description system was
-    # removed, and the user has asked for it to be revisited (#1618). The alternative on the
-    # table: having `_bind_chat` put the guidance in the prompt itself (as task text or a
-    # separate input), which fixes `print()` and the hardcoded name below but changes every
-    # console turn's prompt.
-    #
-    # The name is hardcoded because `__str__` takes no arguments: the guidance can no longer be
-    # phrased against the kwarg the caller bound it under. `_bind_chat` passes it only as
-    # `conversation_history`; a user who interpolates the history under another name
-    # (`{__jaz_main_history__:h}`) gets guidance naming `conversation_history`.
-    def __str__(self) -> str:
-        """The prompt text: guidance to consult the history, plus the transcript."""
-        name = "conversation_history"
-        return (
-            "The conversation so far in this interactive session, oldest first. If the "
-            'user\'s request refers to earlier turns — "that result", "what you said '
-            'before", "the dataframe from turn 2" — examine this instead of guessing: '
-            "each element is a turn whose .prompt is what the user typed, .inputs maps "
-            "the interpolated expressions to the objects passed in, and .result is the "
-            "object returned (or the exception raised, when .error is true). These are "
-            f"the LIVE objects — inspect them directly, e.g. {name}[-1].result. The "
-            "reprs below are truncated; the objects are not.\n\n" + self.transcript()
+    def drop_from_namespace(
+        self,
+        state: PythonREPLState,
+        names: Iterable[str],
+        allow_missing: Iterable[str] = (),
+    ) -> None:
+        # A variable with one of the console's names is the user's or the agent's own,
+        # and is not what the console bound: it stays, shadowing the console's.
+        super().drop_from_namespace(
+            state, [name for name in names if name not in _AGENT_ONLY], allow_missing
         )
 
 
-@dataclass
-class HelperExchange:
-    """One ``%`` exchange: the request and how the helper replied.
+class _Steering(Hook):
+    """Hands the agent of a prompt turn what the user says while it works, as a message
+    before its next query."""
 
-    ``kind`` mirrors the helper's response tag (``"answer"`` or ``"code"``); ``applied``
-    is ``None`` for an answer, else whether the user confirmed the snippet to run.
-    """
+    def __init__(self, session: _Session) -> None:
+        self._session = session
 
-    request: str
-    kind: str
-    content: str
-    applied: bool | None = None
-
-
-class HelperHistory:
-    """The session's ``%`` exchanges, oldest first — rendered to text for the helper invoke."""
-
-    def __init__(self) -> None:
-        self.exchanges: list[HelperExchange] = []
-
-    def record(
-        self, request: str, kind: str, content: str, applied: bool | None = None
-    ) -> None:
-        """Append one ``%`` exchange."""
-        self.exchanges.append(HelperExchange(request, kind, content, applied))
-
-    def __len__(self) -> int:
-        return len(self.exchanges)
-
-    def transcript(self) -> str:
-        """A plain-text rendering of the exchanges, content capped per entry."""
-        if not self.exchanges:
-            return _NO_HELPER_TURNS
-        lines: list[str] = []
-        for number, exchange in enumerate(self.exchanges, 1):
-            lines.append(f"[{number}] % {exchange.request}")
-            content, _ = abbreviate_string(exchange.content, _HISTORY_TEXT_CAP)
-            if exchange.kind == "answer":
-                lines.append(f"    answer: {content}")
-            else:
-                status = "confirmed and run" if exchange.applied else "shown, not run"
-                lines.append(f"    proposed code ({status}): {content}")
-        return "\n".join(lines)
+    def on_llm_query_enter(self, event: LLMQueryEnter) -> list[Effect]:
+        said = self._session.take_said()
+        if not said:
+            return []
+        # Persistent and appended, so that later queries start with this one's messages.
+        return [
+            AddMessages(
+                messages=[
+                    {"role": "user", "content": _STEER_MESSAGE.format(text=text)}
+                    for text in said
+                ],
+                persistent=True,
+            )
+        ]
 
 
 def _template_text(task: Any) -> str:
@@ -456,8 +852,8 @@ def _template_text(task: Any) -> str:
     intact."""
     # Duck-typed on the Template shape (strings/interpolations) rather than importing
     # string.templatelib, which does not exist below 3.14 — this module must stay
-    # importable there. The `str(task)` arm covers a direct `__jaz_chat__(task="...")`
-    # call; the sigil rewrites always emit a t-string. `{{` escapes come back as the
+    # importable there. The `str(task)` arm covers a direct call with a plain string; the
+    # sigils always pass a t-string. `{{` escapes come back as the
     # literal brace they mean (a display-only divergence from the typed line).
     strings = getattr(task, "strings", None)
     interpolations = getattr(task, "interpolations", None)
@@ -474,361 +870,596 @@ def _template_text(task: Any) -> str:
     return "".join(parts)
 
 
-def _bind_chat(history: ConversationHistory) -> Any:
-    """Build the ``__jaz_chat__`` binding: run one prompt turn against ``history``.
+class _PromptInputError(ValueError):
+    """A prompt whose ``{...}`` interpolations cannot be bound as the agent's inputs; the
+    message says which one and what to write instead."""
 
-    The returned callable forwards to ``jaz.invoke`` with the prompt as the ``task``
-    input, hands ``history`` along as the ``conversation_history`` input once it has
-    turns, and records the turn — including one that raises — before returning or
-    re-raising.
+
+# Executive call (user, 2026-11-25): "You have to add some instructions for this (but not
+# too many). the agent is very confused about how to render text in different styles and
+# defaults to not add style to text outputs", after an agent asked for coloured text printed
+# terminal escape codes from a step, which the console showed as the escapes they are, and
+# then answered in plain text. Implementation choices, not decided by the user: it is
+# passed as an input, which is how the console says anything to its agent, and only on a
+# turn whose answer is shown rendered (`_bind_chat`). What it says of each display is the
+# console's own behaviour (`_show_answer`, `_answer_text`, `_displayable`).
+_CONSOLE_DISPLAY = (
+    "How this console shows your work to the user. The text you return is rendered as "
+    "Markdown: **bold**, *italic*, `code`, fenced code blocks, headings, lists, block "
+    "quotes, links and tables are drawn as such, so use Markdown to style an answer. "
+    "Terminal escape codes are not interpreted: in the text you return they are shown as "
+    "the escapes they are, and what a step prints is plain text the user sees only by "
+    "opening the turn's steps."
+)
+
+
+def _bind_chat(session: _Session) -> Any:
+    """Build the function that runs one prompt turn in ``session``'s thread.
+
+    The returned callable runs an invoke that continues the thread, with the prompt as its
+    ``task`` input. The first turn of a thread also gives the agent what the console tells
+    and lends it for the session: ``console_session``, ``console_display`` where answers
+    are shown with their Markdown rendered, the ``jaz`` module and the settings functions
+    (:func:`_settings_tools`), and ``console_instructions`` and ``console_skills`` when the
+    user keeps instructions or skills (:mod:`jaz._console_context`); those two come again
+    on the turn after ``/import`` changes what is used. A turn that follows Python the user
+    ran, or a turn that did not return, gives ``user_activity``, and a capture gives
+    ``console_capture``. The
+    agent runs in the console's sandbox (:func:`_agent_sandbox`), in the session's
+    namespace.
     """
 
-    # A closure over the SAME object build_namespace binds as `__jaz_main_history__`
-    # (which is what `%` reads), so the two surfaces can never see different histories.
-    # The sugar keeps working if a composed namespace drops the dunder binding; only `%`
-    # loses sight of the main history then.
     def chat(*hooks: Any, task: Any, _target: str | None = None) -> Any:
-        prompt = _template_text(task)
-        # Key by the name `normalize_task` will actually bind, not by the source
-        # expression: a `:name` slot renames the binding, so `{data:rows}` reaches the
-        # agent as `rows` and a history keyed by `data` would name a variable the turn
-        # never had. Mirrors the rule rather than calling `normalize_task`, which raises
-        # on an unusable name — that error belongs to the `jaz.invoke` call below, inside
-        # the try, so the failed turn is still recorded.
-        inputs = {
-            (interp.format_spec or interp.expression): interp.value
-            for interp in getattr(task, "interpolations", ())
-        }
-        extra: dict[str, Any] = {}
-        # Omitted (not passed empty) on the first turn: an empty history is nothing to
-        # examine, and the input block would only add prompt noise.
-        if history.turns:
-            extra["conversation_history"] = history
+        thread = session.thread
+        _begin_progress_turns()
         try:
-            result = jaz.invoke(*hooks, task=task, **extra)
-        except BaseException as exc:
-            # Recorded, THEN re-raised: a failed turn is part of the conversation ("why
-            # did that error?"), and the exception object itself is the inspectable
-            # result. Ctrl-C included — an aborted turn is likewise worth remembering.
-            history.record(prompt, inputs, exc, target=_target, error=True)
-            raise
-        history.record(prompt, inputs, result, target=_target)
+            # Worded here because the check below would describe this in terms of an
+            # `invoke()` call and its explicit inputs, neither of which the user wrote.
+            for interp in getattr(task, "interpolations", ()):
+                name = interp.format_spec or interp.expression.strip()
+                if name in _AGENT_ONLY:
+                    raise _PromptInputError(
+                        f"The console already gives the agent an input named `{name}`, so "
+                        f"a prompt cannot bind another. Pass yours under a different name "
+                        f"with the `:` slot, e.g. {{{interp.expression}:my_{name}}}."
+                    )
+            # The check `jaz.invoke` makes of its inputs, made here first so that its
+            # `ValueError` can be told from one the agent raised: `_guarded` prints this one
+            # as its message alone. Implementation choice, not decided by the user:
+            # a second call to a pure function, chosen over reading the raising frame out of
+            # the traceback, which would break silently when the check moves.
+            try:
+                normalize_inputs({"task": task})
+            except ValueError as exc:
+                # TODO(#1920): the message is the one written for a caller of
+                # `jaz.invoke`, in terms a console user did not type.
+                raise _PromptInputError(str(exc)) from exc
+            # In the order the agent reads them: what holds for the session, what happened
+            # since its last step, the request, and what holds for this turn.
+            before: dict[str, Any] = {}
+            if not thread.is_open:
+                before["console_session"] = _CONSOLE_SESSION
+                # Said only where it is so: on a terminal that takes styles, which is where
+                # an answer's Markdown is rendered (`_show_answer`). What is piped or
+                # printed without styles is read as it was written, where Markdown's marks
+                # would be noise.
+                if _styled(sys.stdout):
+                    before["console_display"] = _CONSOLE_DISPLAY
+            # Read again for each thread, so an edit to one of the files reaches the next
+            # conversation, and given again on the turn after `/import` changed what is
+            # used: added to the thread like any other input, so no earlier message changes.
+            redelivered = thread.is_open and session.context_changed
+            given_before = session.given_context if thread.is_open else {}
+            if not thread.is_open or session.context_changed:
+                context = session.reload_context()
+                session.context_changed = False
+                given = dict(given_before)
+                for name, text, what in (
+                    ("console_instructions", context.instructions_text, "instructions"),
+                    ("console_skills", context.skills_text, "skills"),
+                ):
+                    earlier = given_before.get(name)
+                    if text == earlier:
+                        continue
+                    if text is None:
+                        before[name] = _CONTEXT_DROPPED.format(what=what)
+                        given.pop(name, None)
+                        continue
+                    given[name] = text
+                    before[name] = (
+                        text
+                        if earlier is None
+                        else f"{_CONTEXT_REPLACED.format(name=name)}\n\n{text}"
+                    )
+                session.given_context = given
+            if not thread.is_open:
+                before |= {"jaz": jaz, **_settings_tools(sys.stdout, sys.stderr)}
+            activity = session.take_activity()
+            if activity is not None:
+                before["user_activity"] = activity
+            # A captured result is a value for the user's own code, and is not shown.
+            after = (
+                {}
+                if _target is None
+                else {"console_capture": _CONSOLE_CAPTURE.format(target=_target)}
+            )
+            sandbox = _agent_sandbox(_authored_settings()["repl"])
+            opened = len(thread.messages or ())
+            session.begin_turn()
+            try:
+                # The sandbox is the session's REPL for the turn, which is what the turn's
+                # sub-invokes run in; the turn itself runs in the same sandbox over the
+                # session's namespace, given to this invoke alone.
+                with (
+                    _settings_for_block(
+                        repl=sandbox,
+                        protocol=_widened_protocol(_authored_settings()["protocol"]),
+                    ),
+                    session.agent_builtins(),
+                ):
+                    result = _thread_invoke(
+                        thread,
+                        jaz.ConfigOverride(
+                            repl=_SessionREPL.over(sandbox, session.namespace)
+                        ),
+                        _Steering(session),
+                        *hooks,
+                        **before,
+                        task=task,
+                        **after,
+                    )
+            except BaseException as exc:
+                if len(thread.messages or ()) == opened:
+                    # A turn that never reached the thread delivered nothing: what happened
+                    # before it is still to be told, and the agent has no turn to be told
+                    # the end of.
+                    session.put_back(activity)
+                    session.context_changed |= redelivered
+                    session.given_context = given_before
+                    late = "[The user said: {text}]"
+                else:
+                    # Ctrl-C included. The thread may end on a step whose output never
+                    # came, and the next message must not read as that output.
+                    session.note(
+                        "[Your last turn ended without returning: "
+                        f"{_exception_line(exc)}. Its last step may not have finished.]"
+                    )
+                    late = "[The user said, too late for that turn to read it: {text}]"
+                for text in session.end_turn():
+                    session.note(late.format(text=text))
+                raise
+            finally:
+                # However the turn ended, and before anything else can raise: a message
+                # taken after this would wait for a turn that is not running. What a turn
+                # that returned left unread is the next prompt.
+                session.leave_unheard(session.end_turn())
+        finally:
+            # Here, before the answer or the error is printed, so either lands below the
+            # summary line and nothing of the turn's own is cleared with the steps.
+            _contract_progress_turns()
         return result
 
     return chat
 
 
+def _exception_line(exc: BaseException) -> str:
+    """``exc`` as one line: its type, and the first line of its message when it has one."""
+    try:
+        message = str(exc).strip().split("\n", 1)[0]
+    except Exception:  # noqa: BLE001 - an exception's own `str` can raise
+        message = ""
+    return f"{type(exc).__name__}: {message}" if message else type(exc).__name__
+
+
 # ---------------------------------------------------------------------------
-# `% request` jaz helper: answer in words, or propose a snippet to confirm and run
+# The agent: `jaz` as an input, an open sandbox, and settings it can only ask to change
 # ---------------------------------------------------------------------------
-# Née the *settings* helper — successive PRs gave it a config view, the jaz source, and
-# finally a general "anything jaz" mission. The internal names (`jaz_settings`,
-# `_propose_settings_response`, `_settings_reference`, the "settings" sigil kind) keep the
-# original spelling on purpose: they are private, renaming them would churn every test and
-# rewrite-path reference for zero behaviour, and settings remain the one *action* surface.
-def _strip_code_fences(text: str) -> str:
-    """Strip a single markdown code-fence wrapper (```` ```lang ... ``` ````), if present.
+# Executive calls (user):
+# - 2026-10-28: one agent. `%` is the prompt sigil, there is no separate settings helper, and
+#   the agent gets `jaz` (the module) as an input and an open sandbox.
+# - 2026-11-08: an ordinary step is never confirmed; only a change to settings asks for
+#   approval. Chosen over confirming every step, which asked about a step that only listed a
+#   directory.
+# - 2026-11-19: the agent cannot change settings itself, as Claude Code and Codex keep an agent
+#   away from the configuration its harness loads (cited in `jaz._config.configure`). Three
+#   parts: the sandbox is open except for the console's own files (`_agent_sandbox`);
+#   `jaz.configure` refuses agent code (in core); and the agent's route is a request the user
+#   grants (`_settings_tools`). A declined request raises in the agent's step and the turn
+#   goes on, chosen over stopping the turn. None of it is a boundary against code written to
+#   get around it (see the module docstring's limitations): an agent that imports
+#   `jaz._console` can call `_model` itself.
+# - 2026-11-19: the sandbox is set as the session's `repl` for the turn and put back afterwards
+#   (`_settings_for_block`), chosen over a `with ConfigOverride(repl=...)` around the turn and
+#   over changing the config stack in core. Under an override, a model switch made during the
+#   turn stayed invisible to `get_config()` and to sub-invokes until the turn ended.
+# - 2026-11-19: agents keep the session's `exec_timeout`, chosen over lifting the limit while a
+#   question may be open and over pausing the deadline (the open #1885). `set_model` asks while
+#   the agent's step runs, so an answer later than the limit fails the step, nothing changed.
+#   That holds where the deadline can interrupt the blocked read, which the test for it needs:
+#   the main thread of a POSIX system. Inferred from `jaz.repl._exec_guards` and not run: on
+#   Windows, or when agent code calls `set_model` from a thread it started, the read is not
+#   interrupted, so a late yes still switches the model before the step reports its timeout.
+# - 2026-11-27: agent code writes nothing in ~/.jaz without the user's yes ("if the agent tries
+#   to modify anything sensitive, it needs to ask user permission first, which should include
+#   agents.md and skills"). Everything there asks, `settings.json` and `sources.json` included
+#   ("Ask like the rest"), through `write_jaz_file`, and `credentials.json` can be neither read
+#   nor written. The rule is the directory's, with exceptions listed in code, chosen over
+#   `~/.jaz/protected/` and `~/.jaz/restricted/` subfolders: a file added there later is
+#   protected without anyone classifying it, and no existing file moves. This replaces the
+#   2026-11-19 refusal of `settings.json` writes outright; `set_model` stays the route that
+#   checks a model id. The cause was a review point on the console's imports: JAZ's own
+#   AGENTS.md and skills are used in every session without asking, so an instruction injected
+#   through any file the agent reads could otherwise make itself permanent there.
 
-    The helper's task says "no markdown fences", but models wrap code in fences often
-    enough that silently unwrapping is friendlier than exec'ing a ``SyntaxError``. Only a
-    whole-string fence is unwrapped; anything else is returned stripped, verbatim.
+#: Files in ~/.jaz that agent code may write without asking (the "free" tier of the rule
+#: above), each relative to that directory; a directory here would not cover what is in it.
+#: None yet.
+_AGENT_WRITES_FREELY: tuple[str, ...] = ()
+
+
+def _agent_sandbox(repl: object) -> PythonREPL:
+    """``repl`` rebuilt with the console's sandbox, every other setting kept.
+
+    The sandbox allows any import, any attribute and any file except the console's own: its
+    ``open`` refuses to write anything in the console's directory (``~/.jaz``), which agent
+    code changes through ``write_jaz_file`` once the user approves, and to read
+    ``credentials.json``. A
+    REPL that cannot be rebuilt this way (one that is not a :class:`PythonREPL`, or whose
+    constructor takes something it does not keep as an attribute) is replaced by a default
+    :class:`PythonREPL` with that sandbox, and a notice on stderr says so.
     """
-    m = re.match(r"^\s*```[\w-]*[ \t]*\n(.*?)\n?[ \t]*```\s*$", text, re.DOTALL)
-    return m.group(1).strip() if m else text.strip()
+    from jaz.credentials import credentials_path
 
-
-# Curated addendum for the helper's reference document: everything a settings snippet
-# might need that the `jaz.configure` / `jaz.ConfigOverride` docstrings do not cover
-# (hook-based knobs) or do not make operational enough for reliable generation.
-# The non-settings block deliberately pins no how-to phrasing to ('code', ...): "show me
-# how to …" is ambiguous between wanting an explanation and wanting to run something, so
-# the general question/action split does the routing rather than a per-example steer.
-_SETTINGS_ADDENDUM = """\
-Additional jaz settings knowledge:
-
-- Config holds CONFIGURED COMPONENTS, one per group: llm=, repl=, protocol=. You pass the
-  object itself, and its constructor is the list of that group's settings. Dicts of leaves
-  and flat option names (model_config, repl_configs, ...) are REJECTED. Import what you use:
-      from jaz.llm import LiteLLM
-      from jaz.repl import PythonREPL
-      from jaz.protocol import CodeOnlyProtocol
-- Setting a group REPLACES it — a component states itself completely, so there is no partial
-  update. To change one setting, restate the whole component INCLUDING the values you want to
-  keep, reading them off the current config first (see READING below).
-- Model: jaz.configure(llm=LiteLLM(model="openai/gpt-5-mini")). LiteLLM's
-  constructor takes model (a LiteLLM route like openai/gpt-5-mini), retry_policy (a RetryPolicy),
-  allowed_openai_params/drop_params, and any per-request default (temperature, max_tokens,
-  reasoning_effort, ...) forwarded to LiteLLM. The "provider/" prefix is LiteLLM's routing key:
-  it selects the provider within the litellm backend, not the jaz backend — the class does that.
-- The agent's Python sandbox is configured by allow-lists on the REPL (gitignore-glob
-  patterns): allowed_imports (default [] = deny all; ["*"] = allow all; ["numpy", "pandas"]
-  = just those root modules), allowed_attributes, allowed_read_paths, allowed_write_paths,
-  and allow_raise, plus exec_timeout / exec_memory_limit:
-      jaz.configure(repl=PythonREPL(allowed_imports=["numpy"], exec_timeout=60))
-  Because the REPL is replaced, every axis you do not pass returns to its default — restate
-  the ones that must survive.
-- Scope of a change:
-  * session-global: jaz.configure(llm=...) / jaz.configure(repl=...)
-  * scoped block (propagates to nested invokes): with jaz.ConfigOverride(repl=...): ...
-  * one invoke only: jaz.invoke(jaz.ConfigOverride(repl=...), task=...)
-- Budget / iteration / recursion caps are HOOKS, not config fields:
-      with jaz.hooks.BudgetPool(cost_budget=1.0, calls_budget=50): ...
-      with jaz.hooks.IterationLimit(max_iterations=10): ...
-      with jaz.hooks.RecursionLimit(max_depth=3): ...
-  (RecursionLimit is `with`-only — it rejects positional/per-invoke activation.)
-- ANSWERING a question about current settings ("what model am I using?"): a read-only
-  snapshot of the CURRENT config is handed to you as `config` — plain TEXT, one line per
-  group, each the component's constructor call with the values in force:
-      config.llm: LiteLLM(model='openai/gpt-5-mini', ..., temperature=0.2, api_key='***')
-      config.repl: PythonREPL(exec_timeout=30.0, ..., allowed_imports=[], ...)
-      config.protocol: CodeOnlyProtocol(..., max_invoke_input_length=50000, ...)
-  Read the value off the call (the model is the `model=` argument; the backend is the class
-  name — there is no `type` field) and answer in words. Secrets show as '***'; a fresh
-  install shows `config.llm: none configured`. Each line IS the component that will be
-  used, so what you read is what is in force — there is no separate "but what is the
-  default?" question. Return ('answer', ...) with the value, not code.
-- Any CODE you propose that must itself read current settings — e.g. to restate a component
-  while preserving values you are not changing — reads them at runtime with jaz.get_config(),
-  e.g. cfg = jaz.get_config(); jaz.configure(llm=LiteLLM(model=cfg.llm.model_info.name, base_url=...)).
-  That code runs later in the user's console (which can import jaz); you cannot, which is why
-  you ANSWER from `config` but generated CODE reads from jaz.get_config().
-- In the interactive console a session-global jaz.configure(...) line is usually what the
-  user wants; produce `with`-scoped forms only when the request asks for a temporary or
-  one-off change.
-- READING THE JAZ SOURCE: the installed jaz package is readable with the builtin open().
-  `source_root` is the package directory and `source_files` lists every Python file under
-  it, relative to that root — e.g. open(f"{source_root}/config.py").read(). Nothing outside
-  the package tree is readable, and there is nothing to import. Prefer `config` and this
-  reference for settings questions; read the source when a question turns on how jaz
-  actually behaves (defaults, error text, mechanism). Big files: print a slice at a time.
-  When your answer leans on source you read, cite the file path so the user can look too.
-- NON-SETTINGS REQUESTS are in scope: this reference only covers settings, so answer
-  usage/behaviour/debugging questions from the source tree. When the user asks you to run
-  something, hand back a ('code', ...) snippet they confirm before it runs — jaz, invoke and
-  jprint are already bound in their console. Route by the question/action split above: a
-  "how do I …" seeking understanding is a QUESTION (answer it, code block inline if useful);
-  reserve ('code', ...) for an action they want executed now.
-- PROVIDERS, API KEYS, AND SWITCHING MODELS: three console bindings handle these — like
-  jaz/invoke/jprint they are already in scope for any snippet (they are console names, not
-  jaz.* attributes):
-  * set_credential('<provider>') stores an API key for a provider tag ('openai',
-    'anthropic', 'gemini', ...) in ~/.jaz/credentials.json. It prompts for the key with
-    hidden input when the snippet runs — so NEVER ask the user to paste an API key into
-    this conversation and NEVER put a key literal in a snippet; propose
-    set_credential('<provider>') and the prompt collects the key safely.
-  * switch_model('<model-id>') switches the session's model, keeping the current backend
-    (the id is whatever that backend expects — a '<provider>/<model-id>' route for the
-    default litellm backend, a bare id for copilot). It validates the
-    model with a live one-token request FIRST and only switches (persisting the choice to
-    ~/.jaz/settings.json) on success; on failure it raises and the current model stays in
-    force. For any "switch/use model X" action propose switch_model, not a bare
-    jaz.configure(llm=...) — configure skips the validation and can strand the user on a
-    model that does not work. To change backend too, name it:
-    switch_model('gpt-5-mini', backend='copilot').
-  * setup_llm() is the full interactive wizard (provider -> key -> model, live-validated);
-    propose it when the user wants guided setup or has nothing configured yet. Its provider
-    menu also offers 'github copilot', which needs no API key at all — it authenticates as a
-    signed-in gh/copilot CLI and bills GitHub AI credits — so propose it to a user who has no
-    key to store (it needs the jaz-lang[copilot] extra).
-  To add a provider: ('code', "set_credential('anthropic')"). To add one and switch to its
-  model in one confirmed step: ('code', "set_credential('anthropic')\\nswitch_model('anthropic/<model-id>')").
-"""
-
-
-# The helper invoke pins protocol.max_invoke_input_length to this so the reference document (handed
-# in as an ordinary invoke input, and thus subject to per-input truncation) can never be
-# silently truncated as the config docstrings grow. The pin is a fixed, doc-appropriate ceiling
-# held independent of the ambient default: the live reference is ~19k, so 40k sits well clear
-# of it — and if the doc ever outgrew the ceiling, the even head/tail split would take the
-# *middle*, i.e. exactly the per-component catalogues a snippet most needs. Generating those from
-# the registry is what makes the doc grow with every backend registered, so the pin has to stay
-# well clear of it. That it sits *below* the 50k default is fine: the point is a stable ceiling a
-# host's default can't move, not one relative to it. Shared with the drift-guard test so the
-# ceiling is asserted against the same number that is enforced.
-_HELPER_MAX_INPUT_LENGTH = 40000
-
-# Ceiling for the helper's rendered REPL output, pinned alongside max_invoke_input_length. Even
-# the raised 50k default is too small for this helper's main use: printing a source file to study
-# it. 80k is chosen to fit the settings-relevant core modules
-# — `config.py` (~56k) and `_agent.py` (~77k) — in a single read: `config.py` in particular is
-# the file the helper is likeliest to open whole for a settings question, and truncating it
-# would force a slice-and-re-read that costs turns against the tight first-grant budget. The
-# three genuine giants — `dispatcher.py` (~106k), `python_repl.py` (~112k), `console.py` (~137k)
-# — still exceed it and are read in slices; whole-file reads of those are rarely what a
-# *settings* answer needs, and an unbounded ceiling would spend the turn/token budget on one
-# dump. Truncation past the ceiling is not silent — abbreviate_string splices a visible
-# "[...N characters omitted...]" marker at the cut — so the helper sees a read was cut and where,
-# which is what makes the task's "print a slice at a time" instruction actionable on the giants.
-_HELPER_MAX_OUTPUT_LENGTH = 80000
-
-# The one directory the helper may READ: the installed jaz package itself. Resolved so the
-# pattern and secure_open's resolved targets share one canonical space (a symlink that
-# points outside the tree resolves outside it and is denied — fail-closed). The f"/{...}"
-# spelling yields a "//<abs-path>/**" pattern, i.e. absolute-anchored in secure_open's
-# anchor vocabulary. Computed, not a literal, unlike the other sandbox pins: the install
-# location is only known at import time, and pinning a stale path would deny everything
-# (fail-closed) rather than widen anything.
-_JAZ_SOURCE_ROOT = Path(jaz.__file__).resolve().parent
-
-
-# Iteration budget for the settings-helper invoke, and how it grows when the helper can't
-# finish. The first attempt runs on a deliberately small budget: most settings requests are
-# one or two turns, and a tight cap keeps a model that dithers in its REPL cheap. If that
-# attempt exhausts without a response, the user is asked whether to grant more turns, and the
-# offered grant DOUBLES each round — 10, then 20, then 40, ... — so a genuinely hard request
-# can be pushed further on demand while a hopeless one is abandoned after one or two declines.
-#
-# Each grant is a *fresh* invoke with the larger cap, not a resumption: an invoke does not
-# expose a "continue with N more turns" entry point, and the helper is stateless across calls
-# anyway (its only input is the request text). So "give it 10 more turns" is implemented as
-# "re-run it from scratch allowed 10 turns" — the user-facing promise (more room to finish)
-# holds, and 10 > the initial 3, 20 > 10, 40 > 20, so every round really is *more* than the
-# last attempt got.
-_HELPER_INITIAL_ITERATIONS = 3
-_HELPER_FIRST_GRANT = 10
-# Cap the number of escalation rounds so a genuinely hopeless request is abandoned after a few
-# declines rather than re-prompting with a doubled offer indefinitely: 3 rounds = grants of 10,
-# 20, 40 before falling through to the rephrase hint. Only the turn-cap
-# (IterationLimitExhaustedError) path escalates; a spent BudgetPool is caught separately and
-# reported without an offer (#1079 gave the two causes distinct exception types), so this cap is no
-# longer doing double duty as the BudgetPool backstop.
-_HELPER_MAX_GRANTS = 3
-
-
-# The settings helper's sandbox pin, hoisted to a module constant so the security property can
-# be asserted against the real value rather than a copy of it (see
-# ``test_settings_helper_sandbox_pins_every_containment_axis``). See the block comment in
-# ``_propose_settings_response`` for why every axis is listed and why the values are literals.
-#
-# Configured components rather than dicts of leaves, because that is what config holds — and
-# naming a ``PythonREPL`` *is* pinning the language, so the deny-all still applies in a session
-# that had switched REPLs. Built once at import and shared: safe because ``REPL.initialize()``
-# returns a copy with its mutable allow-lists rebound, so a run cannot write back through this
-# template and widen the sandbox for the next one.
-#
-# allowed_read_paths grants exactly the jaz package tree (and nothing else): the helper's
-# job is to explain jaz, and the installed source is public, secret-free material for that.
-# The grant rides the existing secure_open enforcement — reads happen through the builtin
-# open(), the only file API the sandbox exposes. allowed_imports staying [] is load-bearing
-# for this axis too, not just for reaching `configure`: pathlib/os/io read files through
-# their own OS calls, not the wrapped open(), so any import that can touch the filesystem
-# would bypass the read allow-list entirely.
-_HELPER_SANDBOX_OVERRIDE: dict[str, Any] = {
-    "repl": PythonREPL(
-        allowed_imports=[],
-        # Restates the shipped default rather than a tighter list of its own. The frame-bearing
-        # deny-list this pin used to carry lives in `DEFAULT_ALLOWED_ATTRIBUTES` now (see the block
-        # comment there): the escape it closes is not helper-specific, so fixing it per-sandbox
-        # meant every future sandbox re-deriving the same list and the one that forgot being
-        # silently escapable. Consequence accepted deliberately: the helper no longer holds an
-        # attribute policy *stricter* than the default, so a widening of the default widens the
-        # helper too — this change already is one, since the default re-admits `__init__`/`__name__`/
-        # `__qualname__` and the helper had none of them before. The pin's job is to be independent
-        # of SESSION config — which it still is, since a group is replaced wholesale — not of the
-        # module default.
-        #
-        # Passed explicitly even though it equals the default (as `allowed_imports=[]` already is),
-        # so `test_settings_helper_sandbox_pins_every_containment_axis` asserts every axis against a
-        # real value and a future edit dropping an axis is a test failure rather than a silent
-        # inherit.
-        allowed_attributes=list(DEFAULT_ALLOWED_ATTRIBUTES),
-        # Reads only, jaz package tree only (absolute-anchored `//<root>/**`); writes stay []
-        # even inside the tree. This is the grant that lets the helper consult the source.
-        allowed_read_paths=[f"/{_JAZ_SOURCE_ROOT}/**"],
-        allowed_write_paths=[],
-    ),
-    "protocol": CodeOnlyProtocol(
-        max_invoke_input_length=_HELPER_MAX_INPUT_LENGTH,
-        max_repl_output_length=_HELPER_MAX_OUTPUT_LENGTH,
-    ),
-}
-
-
-def _component_catalogue(
-    group: str, entries: Mapping[str, type], default: type | None
-) -> str:
-    """One reference section per component of a group the helper may name.
-
-    Generated from :func:`_registered_components` rather than naming one class, so a backend the
-    console offers is documented to the helper without touching this module —
-    previously only the built-in default appeared, so a snippet could never name a custom one.
-
-    Each entry carries the import path and the ``__init__`` signature because, with config
-    holding components, the constructor *is* that group's settings: the helper needs both to
-    write ``jaz.configure(llm=MyBackend(...))`` at all.
-    """
-    from jaz._instantiate import declared_init_keys
-
-    lines = []
-    for tag, cls in sorted(entries.items()):
+    home = _jaz_home_patterns()
+    credentials = _deny_pattern(credentials_path())
+    # What agent code may write there itself, though the rest asks: nothing yet.
+    writable = [_deny_pattern(config_dir() / name)[1:] for name in _AGENT_WRITES_FREELY]
+    # TODO(#1919): the path rules bind the sandbox's `open` builtin alone, so agent code
+    # reads the credentials file through `pathlib` or `io.open`, and writes in ~/.jaz that
+    # way or by `os.replace` into it.
+    sandbox: dict[str, Any] = {
+        "allowed_imports": ["*"],
+        "allowed_attributes": ["*"],
+        "allowed_read_paths": ["//**", credentials],
+        "allowed_write_paths": ["//**", *home, *writable],
+    }
+    # Rebuilt rather than replaced, so the session's other `repl` settings (settings.json,
+    # `jaz.configure`) still apply. Read off the constructor's own signature, so a parameter
+    # added later is carried too.
+    if isinstance(repl, PythonREPL):
         try:
-            params = list(inspect.signature(cls.__init__).parameters.values())[1:]
-        except (TypeError, ValueError):  # pragma: no cover - builtins / C types
-            params = []
-        shown = {p.name for p in params if p.kind is not inspect.Parameter.VAR_KEYWORD}
-        # The `**kwargs` tail is dropped from the rendered signature rather than printed. Its
-        # local name is the forwarding parameter's (`**query_params` on a backend), which reads
-        # as "only query params go here" — narrower than what an open tail means. What is behind
-        # it is spelled out below instead.
-        sig = "(" + ", ".join(str(p) for p in params if p.name in shown) + ")"
+            kept = {
+                name: getattr(repl, name)
+                for name in inspect.signature(type(repl).__init__).parameters
+                if name != "self" and name not in sandbox
+            }
+            return type(repl)(**kept, **sandbox)
+        except (AttributeError, TypeError):
+            pass
+    print(
+        f"jaz: this session's REPL ({type(repl).__name__}) cannot be rebuilt with the "
+        "console's sandbox, so agent turns use a default PythonREPL.",
+        file=sys.stderr,
+    )
+    return PythonREPL(**sandbox)
 
-        default_marker = "  [default]" if cls is default else ""
-        # Not written as `group=tag` — an assignment form would be the most prominent line of
-        # every entry, and `configure(llm='openai')` raises: config takes the component, and a
-        # tag names a component only in authored data, which this helper never writes.
-        lines.append(f"### {cls.__name__} — tag {tag!r}{default_marker}")
-        lines.append(f"from {_public_home(cls)} import {cls.__name__}")
-        lines.append(f"{cls.__name__}{sig}")
-        # A `**kwargs` tail on a forwarding subclass hides whatever its base declares — the
-        # shipped backends name `retry_policy` themselves, but a third-party one may forward it —
-        # so the inherited keys come from the same MRO walk the boundary uses to decide what a
-        # component accepts.
-        inherited = sorted(declared_init_keys(cls) - shown)
-        if inherited:
-            lines.append("also accepts: " + ", ".join(inherited))
-        if any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params):
-            # Said explicitly because the list above is *not* exhaustive for such a component:
-            # an LLM forwards anything it does not name as a per-request default. Enumerating
-            # those is impossible, so the note stops the enumeration reading as closed.
-            lines.append(
-                "plus any other keyword, kept as a per-request default and sent to the "
-                "provider API (temperature, max_tokens, reasoning_effort, ...)"
+
+#: The most of one input a console turn shows its agent, where the session's protocol keeps
+#: less.
+_TURN_INPUT_CAP = _ACTIVITY_KEPT
+
+# Executive call (user, 2026-11-27): a console turn keeps more of each input than the protocol's
+# default 50,000 characters, "for console turns", chosen over a per-input limit in the protocol
+# (a public API addition) and over giving each instructions file an input of its own. The cause:
+# the instructions of other agents are one input, and on the machine it was measured on (58.6k
+# characters, a repository CLAUDE.md alone 51.7k) the cut took the middle of the most specific
+# file. Accepted with it: every input of a console turn, a `{variable}` interpolated into a
+# prompt included, is kept up to the higher cap, and so are those of the turn's sub-invokes.
+# The cap is the most of the user's Python the console already keeps (implementation choice,
+# not decided by the user). Then (the same day, "Respect an explicit cap"): only the default is
+# raised, and a cap the user set, lower or higher, is kept. A cap set to the default's own value
+# cannot be told from the default, and is raised.
+
+
+def _widened_protocol[P](protocol: P) -> P:
+    """``protocol`` rebuilt to keep up to :data:`_TURN_INPUT_CAP` characters of an input,
+    every other setting kept, when it keeps its class's default; ``protocol`` itself when its
+    cap was set to another value, or when it cannot be rebuilt that way."""
+    cap = getattr(protocol, "max_invoke_input_length", None)
+    # Rebuilt from the constructor's own signature, as `_agent_sandbox` rebuilds the REPL.
+    try:
+        parameters = inspect.signature(type(protocol).__init__).parameters
+        default = parameters["max_invoke_input_length"].default
+    except (KeyError, TypeError, ValueError):
+        return protocol
+    if not isinstance(cap, int) or cap != default or cap >= _TURN_INPUT_CAP:
+        return protocol
+    try:
+        kept = {
+            name: getattr(protocol, name)
+            for name in parameters
+            if name not in ("self", "max_invoke_input_length")
+        }
+        factory: Any = type(protocol)
+        return factory(**kept, max_invoke_input_length=_TURN_INPUT_CAP)
+    except (AttributeError, TypeError, ValueError):
+        return protocol
+
+
+def _jaz_home_patterns() -> list[str]:
+    """The sandbox patterns that deny every write in the console's directory: what is in it,
+    and what each symbolic link in it points at."""
+    # The sandbox matches the resolved path of what is opened, so a link's target must be
+    # denied itself, or a symlinked ~/.jaz/AGENTS.md would be written without a question.
+    # `os.walk` does not follow a link to a directory, so each one's target is walked too, for
+    # the links in it; a tree reached twice, a loop included, is walked once.
+    root = config_dir()
+    patterns = [_deny_pattern(root) + "/**"]
+    tops, walked = [str(root)], set()
+    while tops:
+        top = tops.pop()
+        if os.path.realpath(top) in walked:
+            continue
+        walked.add(os.path.realpath(top))
+        for directory, dirs, files in os.walk(top):
+            for name in (*dirs, *files):
+                path = os.path.join(directory, name)
+                if os.path.islink(path):
+                    target = _deny_pattern(Path(path))
+                    patterns += [target, target + "/**"]
+                    if os.path.isdir(path):
+                        tops.append(path)
+    return patterns
+
+
+def _deny_pattern(path: Any) -> str:
+    """The sandbox pattern that denies exactly ``path``."""
+    # `!//<path>` denies one absolute path. The REPL matches the resolved path of what is
+    # opened, so the pattern is resolved too, and the characters a pattern gives meaning to are
+    # escaped: a config directory named `cfg[1]` would otherwise match nothing.
+    literal = re.sub(r"([\\*?\[\]])", r"\\\1", path.resolve().as_posix())
+    return "!//" + literal.lstrip("/")
+
+
+def _settings_tools(out: TextIO, err: TextIO) -> dict[str, Callable[..., Any]]:
+    """The inputs through which a prompt turn's agent changes what it cannot change itself:
+    the model, and the files in ``~/.jaz``. ``out`` and ``err`` are the terminal's streams,
+    where an approval is asked."""
+    # The streams are bound here, outside any agent step: inside one, `sys.stdout` is that
+    # step's capture proxy, so a prompt printed there lands in the agent's observation instead
+    # of on the user's screen.
+
+    def set_model(model: str) -> str:
+        """Ask the user to switch this console session's model, and switch it if they approve.
+
+        Change the model this way: ``jaz.configure`` refuses agent code and the console's
+        settings file is write-protected. ``model`` is an id on the session's backend,
+        or prefixed to switch backend: ``litellm:<route>``, ``copilot:<id>`` or
+        ``sglang:<model>``. Nothing checks that the id names a real model, so do not guess
+        one: an id that does not exist is saved and fails the user's next turn. Take it from
+        ``model_choices()``, or, when the user names a model that is not there, find its
+        exact id first. That list is short and kept by hand, and models newer than your
+        training data exist, so neither it nor your memory shows that a model does not
+        exist. Look in the provider's own model documentation online, or, for a LiteLLM
+        route, among the keys of ``litellm.model_cost``, and tell the user where the id came
+        from. On approval the model is switched and saved as the user's default; this turn
+        still finishes on the previous model. The question is asked within your step's time
+        limit, which ends the step if the user has not answered by then; give a step that
+        asks more time with a ``# timeout: T`` pragma.
+
+        Raises:
+            PermissionError: The user declined, or no terminal is attached to ask on. Nothing
+                was changed.
+            LookupError: No API key was found for the model's provider, so the user was not
+                asked. The message names two console commands, either of which the user can
+                type (they are not Python): tell them.
+            ValueError: ``model`` cannot be a model id on that backend, or contains a
+                character that does not print.
+        """
+        llm, backend, model_id = _resolve_model(model)
+        provider = _keyless_menu_provider(backend, model_id)
+        if provider is not None:
+            raise LookupError(
+                f"Not switched: {_no_key_found(provider)}. The user can add one with the "
+                f"console command /login {provider}, or make this switch themselves with "
+                f"/model {model.strip()}."
             )
-        doc = inspect.getdoc(cls)
-        if doc:
-            lines.append(doc)
-        lines.append("")
-    return "\n".join(lines)
+        _ask_approval(
+            f"Switch the model to {model.strip()} and save it as your default? [y/N] ",
+            out,
+            err,
+        )
+        return _apply_model(llm, backend, model_id, model.strip())
 
+    def model_choices() -> list[str]:
+        """The model ids the user's ``/model`` menu offers in this session, as ``set_model``
+        takes them: a short hand-kept list for the providers the user has a key for, not
+        everything those providers serve."""
+        return _model_options()
 
-def _public_home(cls: type) -> str:
-    """The public package that exports ``cls`` (``jaz.llm`` for ``LiteLLM``), else its module."""
-    # The user runs the snippets the helper writes, so they must spell the public path — the
-    # shipped components are defined in underscore modules (`jaz.llm._litellm`) and exported
-    # from the package above. Walked upward from the defining module so a third-party backend's
-    # own package resolves the same way; a name has to be in the package's `__all__` and bound
-    # to this very class, or the private module is returned as is.
-    #
-    # An underscore-prefixed candidate is skipped even when it re-exports the class: a private
-    # package carries its own `__all__` (`jaz.hooks._builtin` does), and returning it would put
-    # back the private import this function exists to remove.
-    module = cls.__module__
-    parts = module.split(".")
-    for depth in range(len(parts) - 1, 0, -1):
-        candidate = ".".join(parts[:depth])
-        if parts[depth - 1].startswith("_"):
-            continue
+    def write_jaz_file(path: str, text: str) -> str:
+        """Ask the user to write ``text`` to ``path`` in the console's directory, ``~/.jaz``,
+        and write it if they approve.
+
+        Your code cannot write there itself. It holds your own instructions
+        (``~/.jaz/AGENTS.md``) and skills (``~/.jaz/skills/<name>/SKILL.md``), which are
+        given to you in every later session, and the console's settings, so each change is
+        the user's to approve. ``path`` is relative to ``~/.jaz`` or absolute inside it. The
+        file is replaced by ``text`` whole, and the user is shown the change first. A change
+        to ``settings.json`` takes effect when the next session starts. The question is asked
+        within your step's time limit, which ends the step if the user has not answered by
+        then; give a step that asks more time with a ``# timeout: T`` pragma. Returns the path
+        written.
+
+        Raises:
+            PermissionError: The user declined, no terminal is attached to ask on, or
+                ``path`` is ``credentials.json``. Nothing was written.
+            ValueError: ``path`` is not inside ``~/.jaz``.
+        """
+        # Contained by the path as written, not as resolved: a file in ~/.jaz that is a
+        # symbolic link to elsewhere (a dotfiles repository, say) is still the console's.
+        home = Path(os.path.abspath(config_dir()))
+        target = Path(path).expanduser()
+        target = Path(
+            os.path.abspath(target if target.is_absolute() else home / target)
+        )
+        if not target.is_relative_to(home) or target == home:
+            raise ValueError(f"{path} is not a file in {home}.")
+        if target.resolve() == credentials_path().resolve():
+            raise PermissionError(
+                "credentials.json cannot be written by agent code; the user stores a key "
+                "with the console command /login."
+            )
         try:
-            package = importlib.import_module(candidate)
-        except (
-            ImportError
-        ):  # pragma: no cover - importing `a.b._c` already imported `a`, `a.b`
-            continue
-        if cls.__name__ in getattr(package, "__all__", ()) and (
-            getattr(package, cls.__name__, None) is cls
-        ):
-            return candidate
-    return module
+            before = target.read_text(encoding="utf-8").splitlines(keepends=True)
+        except FileNotFoundError:
+            before = []
+        diff = list(
+            difflib.unified_diff(
+                before,
+                text.splitlines(keepends=True),
+                fromfile=str(target) if before else "/dev/null",
+                tofile=str(target),
+            )
+        )
+        if not diff:
+            return str(target)
+        # The change is part of the question, so it is shown wherever the question is asked
+        # (the ordinary screen, for the full-screen view; stderr or the terminal, for a
+        # redirected stdout), whole, and with no escape sequence of the agent's acted on.
+        where = _displayable(_shown_to_user(target))
+        change = "".join(_displayable(line.rstrip("\n")) + "\n" for line in diff)
+        _ask_approval(
+            f"\nThe agent asks to write {where}:\n{change}Write {where}? [y/N] ",
+            out,
+            err,
+        )
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(text, encoding="utf-8")
+        return str(target)
+
+    return {
+        "set_model": set_model,
+        "model_choices": model_choices,
+        "write_jaz_file": write_jaz_file,
+    }
+
+
+#: Held while a question is shown and answered: agent code may call from several threads, and
+#: without it their questions interleave and each answer goes to whichever reads first.
+_APPROVAL_LOCK = threading.Lock()
+
+
+# Executive call (user, 2026-11-27), for `write_jaz_file`: "if time limit is up, close the ask,
+# tell agent user is busy and to either cycle back to this later or finish up", over keeping
+# the limit with no word to either and over pausing the limit while a question is open (#1885).
+# It is made in `_ask_terminal` and `_ask_approval`, so `set_model`'s question closes the same
+# way (implementation choice, not decided by the user). The 2026-11-19 call stands: the limit
+# is kept, and a late yes changes nothing where the deadline can interrupt the read, which is
+# the main thread; a question asked from a thread the agent started is still answered and
+# acted on. Not done: a "y" typed after the question closed stays in the terminal's input,
+# and the plain console reads it as the user's next line.
+_NO_ANSWER_IN_TIME = (
+    "The user did not answer in time and may be away, so nothing was changed. If it is "
+    "still needed, ask again later in this turn, or finish the turn and tell them what you "
+    "wanted to do."
+)
+
+#: What closes a question the step's time limit cut off.
+_QUESTION_CLOSED = (
+    "\n(No answer in time: the question is closed, and nothing changed.)\n"
+)
+
+
+def _ask_approval(question: str, out: TextIO, err: TextIO) -> None:
+    """Ask the user ``question`` on the terminal; raise ``PermissionError`` unless they say yes."""
+    # A builtin the agent's code meets like any refusal (see `jaz.exceptions`' header).
+    try:
+        with _APPROVAL_LOCK:
+            approved = _ask_terminal(question, out, err)
+    except _NoTerminalError:
+        raise PermissionError(
+            "Not approved: no terminal is attached to ask the user on."
+        ) from None
+    except REPLTimeoutError as exc:
+        # The step's own deadline, which ends the step as before. `_ask_terminal` has told the
+        # user; the agent would otherwise read a step that merely ran out of time.
+        exc.add_note(_NO_ANSWER_IN_TIME)
+        raise
+    if not approved:
+        raise PermissionError("The user declined.")
+
+
+def _is_terminal(stream: TextIO) -> bool:
+    isatty = getattr(stream, "isatty", None)
+    return isatty is not None and bool(isatty())
+
+
+class _NoTerminalError(Exception):
+    """Neither stdin nor ``/dev/tty`` is a terminal to ask on."""
+
+
+def _ask_terminal(prompt: str, stream: TextIO, err: TextIO) -> bool:
+    """Ask ``prompt`` on the user's terminal; ``True`` only for ``y``/``yes``.
+
+    Reads stdin when it is a terminal, else ``/dev/tty``, which is how a piped script (whose
+    stdin was the script) still reaches the user; raises :class:`_NoTerminalError` when there
+    is neither. The prompt goes to the terminal: ``stream`` when it is one, else ``err`` when it
+    is one, else ``/dev/tty`` (both redirected to a file, say). End of input counts as No.
+    """
+    # stderr before `/dev/tty` for a redirected stdout: the answer is read from stdin here,
+    # and stderr is where an interactive tool's prompts go when stdout is data
+    # (implementation choice, not decided by the user).
+    # A step's deadline that cuts the question off is said where the question was, after it
+    # leaves the screen as an answer would, and told to the step display as an answer is.
+    timed_out: REPLTimeoutError | None = None
+    if sys.stdin.isatty():
+        out = next((s for s in (stream, err) if _is_terminal(s)), None)
+
+        def say(text: str) -> None:
+            if out is not None:
+                out.write(text)
+                out.flush()
+                return
+            try:
+                with open("/dev/tty", "w", encoding="utf-8") as tty:
+                    tty.write(text)
+            except OSError:
+                # A terminal on stdin but no controlling terminal to write to: ask anyway,
+                # on stderr, rather than refuse a question the user can still answer.
+                err.write(text)
+                err.flush()
+
+        say(prompt)
+        # Told to the step display in two parts, so a Ctrl-C at the question leaves it
+        # counting the question and not an answer that never came.
+        with _question_on_screen(prompt):
+            try:
+                answer = sys.stdin.readline()
+            except REPLTimeoutError as exc:
+                timed_out, answer = exc, _QUESTION_CLOSED
+        if timed_out is not None:
+            say(answer)
+    else:
+        try:
+            tty = open("/dev/tty", "r+", encoding="utf-8")  # noqa: SIM115 - closed below
+        except OSError as exc:
+            raise _NoTerminalError from exc
+        with tty:
+            tty.write(prompt)
+            tty.flush()
+            with _question_on_screen(prompt):
+                try:
+                    answer = tty.readline()
+                except REPLTimeoutError as exc:
+                    timed_out, answer = exc, _QUESTION_CLOSED
+            if timed_out is not None:
+                tty.write(answer)
+                tty.flush()
+    _note_terminal_output(answer)
+    if timed_out is not None:
+        raise timed_out
+    return answer.strip().lower() in {"y", "yes"}
 
 
 #: The console's own backend registry: the tag a user may write in a settings block, mapped to
@@ -880,595 +1511,9 @@ _CONSOLE_RESOLVERS = {
 }
 
 
-def _registered_components() -> dict[str, Mapping[str, type]]:
-    """Every component the settings helper may name, per group.
-
-    The LLM group comes from the console's own :data:`_CONSOLE_LLM_BACKENDS`; ``repl`` and
-    ``protocol`` are core's one default each, read off a fresh default config rather than
-    hardcoded here so the name and class cannot drift from what core actually ships.
-    """
-    # Not a growth path: `_default_components` returns exactly one component per group by
-    # construction, so a second in-tree REPL would still not appear. Documenting one of each is
-    # the honest scope while `_CONSOLE_RESOLVERS` is LLM-only — which also means a settings file
-    # can no longer name a custom REPL or protocol at all, a real narrowing for anyone who had
-    # registered one.
-    # Imported from the private module rather than the `jaz.repl` / `jaz.protocol` package
-    # re-exports. The laziness is vestigial — `_console` imports `jaz` at module scope, which
-    # already loads both packages — and is kept only because moving it buys nothing.
-    from jaz._config import _default_components
-
-    defaults = _default_components()
-    return {
-        "llm": dict(_CONSOLE_LLM_BACKENDS),
-        "repl": {"python": type(defaults["repl"])},
-        "protocol": {"code_only": type(defaults["protocol"])},
-    }
-
-
-def _settings_reference() -> str:
-    """The reference document handed to the settings-helper agent.
-
-    Built from ``inspect.getdoc`` on ``Config`` (the nested set-surface contract) and on
-    ``jaz.ConfigOverride``, plus a generated catalogue per group — every *registered*
-    component with its import path, constructor and docstring — plus the curated
-    ``_SETTINGS_ADDENDUM`` for hook-based knobs and console conventions.
-    """
-    # #961 moved the settings prose out of `jaz.configure`'s docstring and onto the config classes,
-    # which is why this reads the class docstrings rather than `inspect.getdoc(jaz.configure)`.
-    #
-    # Why dynamic docstrings rather than the alternatives (deliberate):
-    #
-    #   - `inspect.getsource(Config)` was rejected: hundreds of lines dominated by validation code
-    #     and internal design rationale, which would mislead a snippet-writing model and burn
-    #     tokens.
-    #   - A fully static curated text was rejected: it drifts silently as config fields evolve. The
-    #     docstrings move with the code; only the addendum can drift, and a test pins the key names
-    #     it must keep mentioning.
-    #   - `inspect.getdoc(jaz.configure)` is not the source here: the `configure` docstring still
-    #     documents the pre-nesting flat option names, which now *raise* — feeding it to the helper
-    #     would actively teach it broken code. The class docstrings are the ones kept current. If
-    #     the `configure` docstring is refreshed upstream, it would be the better single source
-    #     again.
-    from jaz._config import Config, _default_components
-
-    parts = [
-        f"## jaz Config (set via jaz.configure(**groups))\n{inspect.getdoc(Config) or ''}"
-    ]
-
-    # Every registered component, not just the built-in default — a group *is* its configured
-    # component now, so the reference has to name each one the helper is allowed to build.
-    registered = _registered_components()
-    # Read off `_default_components`, which is core's own answer to "what does a group fall back
-    # to", rather than a second list here. A `[default]` marker is the one hint telling the helper
-    # which component it gets for free, so a copy that silently drifts is worse than no marker at
-    # all. `llm` has no entry — there is no default model — so its group is rendered without one.
-    defaults = {group: type(c) for group, c in _default_components().items()}
-    for group, title in (
-        ("llm", "llm — backends (jaz.configure(llm=...))"),
-        ("repl", "repl — REPL execution layers (jaz.configure(repl=...))"),
-        ("protocol", "protocol — LLM<->REPL codecs (jaz.configure(protocol=...))"),
-    ):
-        parts.append(
-            f"## {title}\n"
-            + _component_catalogue(group, registered[group], defaults.get(group))
-        )
-
-    parts.append(f"## jaz.ConfigOverride\n{inspect.getdoc(jaz.ConfigOverride) or ''}")
-    parts.append("## " + _SETTINGS_ADDENDUM)
-    return "\n\n".join(parts)
-
-
-def _current_settings_view() -> str:
-    """A read-only snapshot of the CURRENT config as plain text — one line per group
-    (``config.llm`` / ``config.repl`` / ``config.protocol``).
-
-    Handed to the settings helper as ``config`` so a read-only question ("what model am I
-    using?") is answered directly from live state, instead of coming back as code the user must
-    confirm and run. The helper's sandbox denies imports, so it cannot call
-    :func:`jaz.get_config` itself; this text gives it the values — and only the values — it needs.
-
-    Each line is the component's own ``repr``, which for every shipped component renders the
-    constructor call it was built with (secrets as ``'***'``, redacted by the class that holds
-    them) — the same way a hook is described by its dataclass ``repr`` in a trace. A component
-    without a ``repr`` of its own shows as its class name plus, for a backend, ``model_info.name``.
-    """
-    # Rendered as TEXT, not an object, by explicit user decision (weighing a review note that a
-    # live object is the first non-string ever put in this sandbox). The helper only reads values
-    # to write prose — it never navigates the snapshot programmatically — so text loses nothing.
-    # A string keeps the sandbox's inputs strings-only: there is no instance whose `__class__` /
-    # `__globals__` a reader could walk, so read-only holds BY CONSTRUCTION rather than via a
-    # guard. `repr` is the component's public description of itself; nothing here reads a
-    # private attribute of any component (user, 2026-09-17: the console is a client of the
-    # backends, with the same standing as any script).
-    # The authored settings rather than `jaz.get_config()`, so a fresh install can still ask
-    # what is in force: with no LLM configured there is no config to report, but there is
-    # plenty to say about the other two.
-    settings = _authored_settings()
-    lines: list[str] = []
-    for group in ("llm", "repl", "protocol"):
-        component = settings.get(group)
-        if component is None:
-            # Only `llm` can be absent (a fresh install); the other two always have a default.
-            lines.append(f"config.{group}: none configured")
-            continue
-        lines.append(f"config.{group}: {_describe_component(group, component)}")
-    return "\n".join(lines)
-
-
-def _describe_component(group: str, component: object) -> str:
-    """``repr(component)`` when the class defines one; the class name (and model) otherwise."""
-    if type(component).__repr__ is not object.__repr__:
-        try:
-            return repr(component)
-        except Exception:
-            pass
-    text = f"{type(component).__name__}(...)"
-    if group == "llm":
-        name = getattr(getattr(component, "model_info", None), "name", None)
-        text += f"  # model={name!r}, configured in code"
-    return text
-
-
-def _jaz_source_listing() -> list[str]:
-    """Relative paths of every Python file in the installed jaz package, sorted.
-
-    Handed to the settings helper as ``source_files`` — its map of what it may read. The
-    sandbox denies all imports, so the helper has ``open()`` but no way to *list* a
-    directory (``os``/``pathlib`` are unreachable); without this input the read grant on
-    ``_JAZ_SOURCE_ROOT`` would only cover files it could guess the names of.
-    """
-    # ~99 files ≈ 3k characters — comfortably inside the 40k per-input ceiling, so the
-    # listing cannot be the thing truncation eats. __pycache__ is skipped as noise (the
-    # read grant still covers it; hiding it from the map is curation, not containment).
-    return sorted(
-        p.relative_to(_JAZ_SOURCE_ROOT).as_posix()
-        for p in _JAZ_SOURCE_ROOT.rglob("*.py")
-        if "__pycache__" not in p.parts
-    )
-
-
-# The helper answers in one of two shapes, tagged by the first tuple element so the console
-# can tell them apart without guessing from the text:
-#   ("code",   snippet) — Python to CONFIRM then run: a settings change (jaz.configure(...))
-#                         or any other jaz-related action the user asked to perform.
-#   ("answer", text)    — a plain-language reply to PRINT verbatim: a question answered from the
-#                         redacted `config` text snapshot, `reference`, or the jaz source, or why a
-#                         request can't be met.
-# A tagged tuple of built-ins (not a custom dataclass) is deliberate: the helper's sandbox denies
-# all imports, so it can only `return` values it can spell with literals — a `(str, str)` tuple it
-# can, a `SettingsResponse(...)` it could not (the class is unreachable without an import). The
-# `Literal` tag is the "how does it say which kind" mechanism; beartype checks it at the return
-# boundary, so a mistagged reply is rejected and retried rather than mis-dispatched here.
-_HELPER_RESPONSE_TYPE = tuple[Literal["code", "answer"], str]
-
-
-def _propose_settings_response(
-    request: str,
-    max_iterations: int = _HELPER_INITIAL_ITERATIONS,
-    main_conversation: str = _NO_MAIN_TURNS,
-    helper_conversation: str = _NO_HELPER_TURNS,
-) -> _HELPER_RESPONSE_TYPE:
-    """Ask a sandboxed helper agent how to handle ``request``; return ``(kind, content)``.
-
-    ``kind`` is ``"code"`` (``content`` is a Python snippet the caller confirms and runs) or
-    ``"answer"`` (``content`` is plain text the caller prints verbatim). See
-    ``_HELPER_RESPONSE_TYPE`` for why the two modes exist and why they ride a tagged tuple.
-
-    **This function never executes anything** — proposing and applying are separated on
-    purpose (the user's core requirement: the helper must not be able to change settings
-    itself). The sandbox makes that a guarantee, not a convention:
-
-    1. The positional ``ConfigOverride`` names a ``PythonREPL`` with ``allowed_imports=[]``
-       (deny-all) regardless of how the session is configured — an override replaces the
-       whole ``repl`` group, so the deny-all applies to the REPL the helper actually gets —
-       so the helper agent cannot ``import jaz`` (nor ``sys``/``importlib``) to reach
-       ``configure``.
-    2. ``RecursionLimit(max_depth=1)`` makes the helper a leaf: ``DisableRecursion`` means
-       no ``invoke`` is bound in its REPL, and nothing else of JAZ's ever is — no
-       ``configure``, no nested ``invoke``. (Entered via ``with`` — RecursionLimit rejects
-       positional use.)
-    3. Its REPL namespace holds only the inputs — the ``request``/``reference`` strings, the
-       ``config`` TEXT snapshot (a redacted view of current settings, see
-       :func:`_current_settings_view`), the ``source_root``/``source_files`` map of the jaz
-       package, and the ``main_conversation``/``helper_conversation`` transcripts; the
-       console namespace is unreachable from inside the invoke. Because ``config`` and the
-       transcripts are text and not objects, they widen what the helper can *read* without
-       adding any instance whose class or globals a reader could walk — which is why the
-       main history arrives here as ``ConversationHistory.transcript()`` text while a main
-       turn gets the live object. File reads go through the sandboxed
-       ``open()``, whose allow-list grants exactly the jaz package tree (see
-       ``_HELPER_SANDBOX_OVERRIDE``) — the same read-not-reach property, extended from config
-       values to jaz's own source.
-    4. Its sole effect channel is the returned ``(kind, content)`` tuple. A ``"code"``
-       ``content`` crosses into the console only through :func:`jaz_settings`'
-       printed-snippet + ``[y/N]`` confirmation — the same trust boundary as the user typing
-       the code themselves. An ``"answer"`` ``content`` is printed verbatim and never
-       executed, so it carries no privilege regardless of what the model wrote.
-
-    Cost/model: uses the ambient model config (respects ``--model`` and in-session
-    ``jaz.configure``) rather than a hardcoded cheap model — there is no guarantee which
-    provider keys exist. Cost is bounded instead: leaf-only + ``IterationLimit(max_iterations)``
-    + a small prompt. ``max_iterations`` defaults to a tight cap; :func:`jaz_settings` re-calls
-    with a larger one when the user grants the helper more turns (see ``_HELPER_FIRST_GRANT``).
-
-    The task is a plain ``str`` (NOT a t-string): ``task`` is an ordinary input, and this
-    module must stay importable on Python < 3.14, so no literal ``t"..."`` may appear in
-    this file's source (only the sigil *rewrites* may emit them).
-    """
-    from jaz.hooks import IterationLimit, RecursionLimit
-
-    # Task-prompt subtleties, learned from live failures:
-    # - "deliver by RETURNING the value" must be explicit. The first wording ("return
-    #   only the code") read as *formatting* advice; on a read-only request the agent
-    #   wrote `#`-comment REPL turns without ever finishing, burned its 3 iterations, and
-    #   the user got an IterationLimitExhaustedError traceback instead of a proposal. (The
-    #   wording used to add "finish IMMEDIATELY — do NOT run anything"; the source-read grant
-    #   retired that half, since consulting a file IS running something. The pinned part is
-    #   the delivery contract — the response arrives by `return`, never as comment/print.)
-    # - Questions are first-class: a *helper* that rejects *questions* is exactly the
-    #   discoverability failure `%` exists to fix. Every question is an ("answer", text):
-    #   live-state questions are read straight off the `config` text snapshot handed in below,
-    #   how-to/conceptual ones off the `reference`, how-does-jaz-work ones off the source
-    #   tree, and an impossible request explains itself. ("code", ...) is reserved for
-    #   ACTIONS — a settings change or other jaz code the user asked to run — so the [y/N]
-    #   gate only ever appears when something would actually execute. This split is what the
-    #   `config` text snapshot buys — before it, a live-state question had to come back as code
-    #   that reads jaz.get_config() at run time (the sandbox denies imports, so the helper
-    #   itself could not read the running config), forcing a needless [y/N] on a pure
-    #   question.
-    # Naming a `PythonREPL` carries the deny-all import list with it: the allow-lists are that
-    # component's settings, so handing over the configured component is what makes the sandbox
-    # and the REPL it applies to inseparable. They could drift apart when a REPL was named by a
-    # tag with its settings in a separate bag.
-    #
-    # EVERY containment axis is pinned explicitly, not just `allowed_imports`. An earlier version
-    # pinned imports alone and claimed the rest reset to their fail-closed defaults because the
-    # params bag was "rebound wholesale". It was not: the config layer deep-merged dict leaves via
-    # `_merge_leaf`, so only the keys actually named were replaced. A session that had widened
-    # `allowed_attributes` to ["*"] therefore leaked dunder access — and with it
-    # `__class__`/`__subclasses__` reachability — straight into the helper's sandbox, defeating
-    # the deny-all import list it was paired with.
-    #
-    # The values are literals rather than references to `DEFAULT_ALLOWED_ATTRIBUTES` /
-    # `_DEFAULT_ALLOWED_*` on purpose: a security pin must not track a constant that a future
-    # default change — or tests/conftest.py's `_relaxed_sandbox_defaults` fixture, which
-    # monkeypatches exactly those constants — can move underneath it.
-    #
-    # `allow_raise` is deliberately NOT pinned: it decides whether a raise finishes the turn,
-    # its default is True, and it is not a containment axis.
-    #
-    # protocol.max_invoke_input_length is pinned so the reference doc can't be truncated regardless of
-    # docstring growth (see _HELPER_MAX_INPUT_LENGTH).
-    with RecursionLimit(max_depth=1):
-        raw = jaz.invoke(
-            ReturnType(_HELPER_RESPONSE_TYPE),
-            jaz.ConfigOverride(**_HELPER_SANDBOX_OVERRIDE),
-            # Supply the last-turn nudge explicitly: core hooks no longer emit any default
-            # framing, so a bare IterationLimit would give the helper only the hard abort. With
-            # warn_remaining=1 the agent gets this warning on its final allowed turn (mirrors the
-            # old built-in "last allowed REPL interaction" NOTE, now caller-owned text).
-            IterationLimit(
-                max_iterations=max_iterations,
-                warning_text=(
-                    "This is your last allowed REPL iteration -- you must finish up "
-                    "your work and terminate the REPL session in this turn."
-                ),
-                warn_remaining=1,
-            ),
-            task=(
-                "The user typed a request about jaz (the LLM-agent framework this console "
-                "runs) — its settings, API, usage, behaviour, or a problem they hit; it is in "
-                "`request`. You are given `config`, a read-only TEXT snapshot of the CURRENT "
-                "settings (one line per group — `config.llm`, `config.repl`, `config.protocol` — "
-                "each the component's constructor call with the values in force, e.g. "
-                "`config.llm: LiteLLM(model='openai/gpt-5-mini', ...)`), and `reference`, the "
-                "settings API docs. You can also READ the jaz "
-                "source code: `source_files` lists every Python file in the installed jaz package "
-                "as a path relative to `source_root`, and open(f'{source_root}/<path>').read() "
-                "returns one — consult it whenever `config` and `reference` do not settle the "
-                "question (print slices of big files). `main_conversation` is a transcript "
-                "of the user's session with the console's main agent (its `>` prompts, "
-                "inputs and results), and `helper_conversation` is the transcript of your "
-                "own earlier `%` exchanges in this session — when the request refers to "
-                "something said before ('what did you mean by ...', 'that error', 'the "
-                "result from earlier'), read them before answering. Only these are "
-                "available; decide how "
-                "to respond and finish by RETURNING a (kind, content) tuple — do NOT leave "
-                "your response as a REPL comment or print it.\n"
-                "- Return ('answer', text) for any QUESTION: read the answer off `config` for "
-                "current settings ('what model am I using?'), settle how-to/conceptual "
-                "questions from `reference`, read the source for anything about how jaz "
-                "works or why it behaved some way, or explain why a request cannot be done. "
-                "`text` is the reply, e.g. return ('answer', 'You are using ...').\n"
-                "- Return ('code', snippet) for any ACTION the user asked to perform: a "
-                "settings change (usually jaz.configure(...)) or other jaz-related Python "
-                "they want to run (e.g. an example jaz.invoke(...) call). The user confirms "
-                "before it runs in their console. `snippet` is one plain string of Python, no "
-                "prose and no markdown fences, e.g. return ('code', 'jaz.configure(...)')."
-            ),
-            request=request,
-            reference=_settings_reference(),
-            config=_current_settings_view(),
-            source_root=str(_JAZ_SOURCE_ROOT),
-            source_files=_jaz_source_listing(),
-            main_conversation=main_conversation,
-            helper_conversation=helper_conversation,
-        )
-    kind, content = raw
-    # Fences only make sense to strip on code; an answer is printed verbatim.
-    return kind, (_strip_code_fences(content) if kind == "code" else content)
-
-
-def _offer_llm_setup(reason: str) -> bool:
-    """Report that the ``%`` helper cannot run (``reason``), offer the setup wizard, and
-    return ``True`` when setup finished with a working model.
-
-    Called only with a tty present (the callers check). Defaults to **yes** — the opposite
-    of the ``Run this?``/grant prompts — because accepting executes nothing and spends
-    nothing: it opens the same skippable wizard the console starts with, and a user whose
-    helper just failed for want of an LLM is here to fix exactly that.
-    """
-    print(f"%: the helper needs a working LLM, but {reason}.")
-    answer = input("Set one up now? [Y/n] ").strip().lower()
-    if answer in {"", "y", "yes"}:
-        return setup_llm()
-    print("%: skipped — run setup_llm() when you're ready.", file=sys.stderr)
-    return False
-
-
-def _grant_more_helper_turns(grant: int) -> bool:
-    """Ask the user whether to retry the settings helper with a budget of ``grant``; True on yes.
-
-    Called only after the helper exhausted its budget, and only with a tty present (the caller
-    checks), so there is always a human to answer. Defaults to No — like the ``Run this?``
-    prompt, silence does not spend more of the user's budget.
-    """
-    # "Retry with a budget of {grant}", not "give it {grant} more": each round is a fresh invoke
-    # capped at ``grant`` turns *total* (the prior attempt's turns are discarded, not added to),
-    # so additive phrasing would overstate what the grant buys. "Retry" also signals the restart.
-    answer = input(
-        f"%: the helper ran out of turns. Retry with a budget of {grant}? [y/N] "
-    )
-    return answer.strip().lower() in {"y", "yes"}
-
-
-def jaz_settings(request: str, namespace: dict[str, Any]) -> None:
-    """Back the ``% request`` sigil: get the helper's response, then answer or confirm+run.
-
-    The helper is handed text transcripts of the session's conversation histories (read
-    from ``namespace`` — the main ``>`` turns and the prior ``%`` exchanges), so a request
-    may refer back to them; each ``%`` exchange is in turn recorded into the helper
-    history. The helper (sandboxed — see :func:`_propose_settings_response` for why it
-    cannot apply anything itself) replies in one of two shapes:
-
-    - ``"answer"`` — a plain-language reply (a how-to, an explanation of jaz behaviour, or
-      why a request can't be done). It is **printed verbatim and never executed**, so there
-      is nothing to confirm: it prints in every mode, including a ``.jaz`` script or piped
-      stdin, because reading back text is safe with no human present.
-    - ``"code"`` — a snippet to run. It is printed, then ``Run this? [y/N]`` is asked; only an
-      explicit ``y``/``yes`` executes it **in the console namespace**, exactly as if the user
-      had typed it at the prompt (``namespace`` arrives via the ``globals()`` argument in the
-      rewritten call, so this works identically for the interactive, one-shot, and script
-      paths). After "y" the snippet runs unsandboxed *by design*; the printed-snippet +
-      confirmation (defaulting to No) is the trust boundary.
-
-    Exec errors propagate: the call site is a rewritten console line, so a raising
-    snippet is reported exactly like any erroring line (traceback via ``showtraceback``,
-    ``errored`` set for the script runner's fail-fast, exit 1 in one-shot mode).
-
-    One deliberate exception to "errors propagate": a helper invoke that runs out of
-    *iterations* without returning a response (``IterationLimitExhaustedError``, e.g. the model
-    dithered in its REPL) is a *helper quality* failure, not a user error — surfacing it
-    as a 30-line traceback through ``jaz.invoke`` internals (the observed UX) buries the
-    one actionable fact. Before giving up, the user is offered progressively larger turn
-    budgets (see ``_HELPER_FIRST_GRANT``): a request that just needed more room to finish can
-    be pushed further on demand, and only after a decline (or the offer cap, or with no tty
-    to ask) is it reported as a one-line hint to rephrase. A spent session cost/calls pool
-    (``BudgetPoolExhaustedError`` from ``jaz --max-cost/--max-calls``) is reported the same
-    one-line way but *without* a turn offer — more turns cannot refill it. A missing or
-    non-working LLM is likewise a state the helper cannot talk its way out of (it *is* the
-    LLM), so an interactive session is offered the :func:`setup_llm` wizard instead — up
-    front when the gap is detectable without a request, or on an ``AuthenticationError``
-    from the invoke itself, after which the request is retried once against the new
-    configuration. Other exceptions (config errors, other provider/network failures) still
-    propagate with full tracebacks — those need their detail.
-
-    Applying ``"code"`` is interactive-only. When stdin is not a tty (a ``.jaz`` script or
-    piped input) there is nobody to confirm, so the snippet is printed (for copy-paste) and
-    the call then **raises**: an un-appliable settings line is a script error, not a silent
-    no-op, so the run fails fast with a nonzero exit like any other erroring line — rather
-    than continuing against the unconfigured session and exiting 0. (An ``"answer"`` needs no
-    confirmation, so it does not hit this path.)
-    """
-    from jaz.exceptions import BudgetExhaustedError, IterationLimitExhaustedError
-
-    # The session's conversation memory, read from the console namespace (bound there by
-    # build_namespace). isinstance rather than duck-typing: the namespace is user-writable
-    # Python globals, so a rebound/deleted name must degrade to "no history", not a
-    # mid-turn AttributeError. A degraded history also means no recording — there is
-    # nowhere trustworthy to record to.
-    main_history = namespace.get("__jaz_main_history__")
-    helper_history = namespace.get("__jaz_helper_history__")
-    main_conversation = (
-        main_history.transcript()
-        if isinstance(main_history, ConversationHistory)
-        else _NO_MAIN_TURNS
-    )
-    helper_conversation = (
-        helper_history.transcript()
-        if isinstance(helper_history, HelperHistory)
-        else _NO_HELPER_TURNS
-    )
-
-    # The helper is itself an LLM agent, so a session with no usable LLM kills the "ask
-    # the helper to fix it" surface exactly when it is most needed. Interactive sessions
-    # get the deterministic wizard instead: offered up front when the gap is detectable
-    # (no model / no key anywhere — a presence check, so it costs no request), and again
-    # in the loop below if the invoke itself dies of an auth failure (a revoked or wrong
-    # key, which the presence probe cannot see). Non-tty runs skip both offers — nobody
-    # is there to answer them — and keep the existing propagate-the-error behavior.
-    if sys.stdin.isatty():
-        if _llm_setup_gap() and not _offer_llm_setup("no model is configured"):
-            return
-
-    # Start on the tight default budget. On the helper's own turn-cap exhaustion, offer the
-    # user a doubling grant (10 -> 20 -> 40 -> ...) and re-run with it, up to _HELPER_MAX_GRANTS
-    # rounds. Interactive-only: a run with no tty has nobody to grant more turns, so it falls
-    # straight through to the rephrase hint. A session-wide BudgetPool (jaz --max-cost/--max-calls)
-    # propagates into this nested invoke and exhausts as a BudgetPoolExhaustedError; more *turns*
-    # cannot refill a spent cost/calls pool, so that case is reported without an offer. The distinct
-    # exception types (#1079) are what let the two be told apart here — previously both arrived as a
-    # bare BudgetExhaustedError and only the round cap kept the pool case from looping forever.
-    budget = _HELPER_INITIAL_ITERATIONS
-    grant = _HELPER_FIRST_GRANT
-    grants_offered = 0
-    setup_offered = False
-    while True:
-        try:
-            kind, content = _propose_settings_response(
-                request,
-                max_iterations=budget,
-                main_conversation=main_conversation,
-                helper_conversation=helper_conversation,
-            )
-            break
-        except IterationLimitExhaustedError as exc:
-            if (
-                grants_offered >= _HELPER_MAX_GRANTS
-                or not sys.stdin.isatty()
-                or not _grant_more_helper_turns(grant)
-            ):
-                print(
-                    f"%: the helper could not produce a response ({exc}). "
-                    "Try rephrasing the request.",
-                    file=sys.stderr,
-                )
-                return
-            budget, grant = grant, grant * 2
-            grants_offered += 1
-        except BudgetExhaustedError as exc:
-            # A spent cost/calls pool (BudgetPoolExhaustedError, or any other non-iteration
-            # BudgetExhaustedError): more turns cannot help, so report and stop with no offer.
-            # Listed after IterationLimitExhaustedError so the subclass branch wins.
-            print(
-                f"%: the helper could not run — the session budget is exhausted ({exc}). "
-                "Raise the --max-cost/--max-calls ceiling or start a new session.",
-                file=sys.stderr,
-            )
-            return
-        except AuthenticationError as exc:
-            # A revoked/wrong key passes the presence probe above and only surfaces here,
-            # on the invoke itself. `setup_offered` caps the offers made FROM THIS handler
-            # at one: a second auth failure right after a completed setup means the freshly
-            # validated pair broke in the last seconds (or the provider is flapping) —
-            # re-prompting forever would be a worse loop than reporting it. A successful
-            # setup retries this request against the new configuration. (The up-front gap
-            # check at the top of jaz_settings can also offer the wizard without setting
-            # this flag; a gap-then-auth-failure line may thus see two offers, but the
-            # second follows a genuinely different failure.)
-            if setup_offered or not sys.stdin.isatty():
-                print(
-                    f"%: the helper could not authenticate with the LLM ({exc}). Fix the "
-                    "key with set_credential(...) or run setup_llm().",
-                    file=sys.stderr,
-                )
-                return
-            setup_offered = True
-            if not _offer_llm_setup(f"its LLM call failed to authenticate ({exc})"):
-                return
-
-    # One record per `%` line, written at whichever exit resolves it so `applied` reflects
-    # what actually happened. A helper failure above records nothing — there was no reply
-    # to remember, and the printed hint already tells the user what happened.
-    def remember(applied: bool | None = None) -> None:
-        if isinstance(helper_history, HelperHistory):
-            helper_history.record(request, kind, content, applied)
-
-    # An answer is just text: print it and stop. No confirmation, and no interactive-only
-    # gate — nothing runs, so it is safe with no human at the prompt (a script/piped `%
-    # what does allowed_imports do?` still gets its answer).
-    if kind == "answer":
-        remember()
-        print(f"\n{content}")
-        return
-
-    snippet = content
-    tty = sys.stdout.isatty()
-    dim, reset = ("\033[2m", "\033[0m") if tty else ("", "")
-    print("\nThe helper proposes:\n")
-    for line in snippet.splitlines():
-        print(f"    {dim}{line}{reset}")
-    print()
-    if not sys.stdin.isatty():
-        # `%` is interactive-only (settled with the user): applying a snippet requires a human
-        # at the prompt to confirm it, and there is no tty here (a `.jaz` script or piped
-        # stdin). Raise rather than print-and-return: a settings line that silently applied
-        # nothing yet exited 0 would let a script that "% configure then work" run against the
-        # unconfigured session and *look* like it succeeded. Raising routes through the same
-        # showtraceback -> `errored` path as any other failing line, so the run fails fast
-        # (nonzero exit) like `python file.py`. The snippet is already printed above, so the
-        # copy-paste-into-an-interactive-session affordance is preserved.
-        #
-        # Accepted trade (the answer path added a second way to reach exit 0 in a script): the
-        # early `answer` return above prints-and-continues, so the same `% ...` line can now
-        # raise or exit 0 depending on the model's tag, and a script's exit code for it isn't
-        # reproducible run-to-run. This is fine precisely because it splits on whether anything
-        # was *meant* to apply: an `answer` applies nothing by construction (no silent drop to
-        # guard against), whereas this raise guards the `code` path — the only one where a
-        # settings change was intended and would otherwise be silently skipped.
-        remember(applied=False)
-        raise RuntimeError(
-            "%: applying the helper's code is interactive-only — it needs a tty to confirm "
-            "before applying, so it cannot run in a script or piped input. The proposed "
-            "snippet is shown above; apply it from an interactive session or paste it into "
-            "your script directly."
-        )
-    answer = input("Run this? [y/N] ").strip().lower()
-    if answer not in {"y", "yes"}:
-        remember(applied=False)
-        print("%: discarded — nothing was changed.")
-        return
-    # Recorded at confirmation rather than after the exec: the user said run it, so a
-    # snippet that then raises is still part of the conversation ("% that errored — why?"),
-    # with the traceback on screen as the rest of the story.
-    remember(applied=True)
-    exec(compile(snippet, "<jaz-settings>", "exec"), namespace)
-    print("✓ applied")
-
-
-def _settings_source(text: str) -> str:
-    """Build the rewritten source for a ``% request`` line.
-
-    ``{text!r}`` (repr) escapes quotes/backslashes exactly, and the request is passed
-    verbatim — no t-string, so no ``{var}`` interpolation and no brace/quote limitations
-    (and the ``%`` path compiles on any interpreter, unlike the prompt sigils).
-    ``globals()``, evaluated *inside* the rewritten line, is the console namespace itself —
-    which is how :func:`jaz_settings` gets the namespace to exec a confirmed snippet into
-    (and to read/record the session's conversation histories) with zero extra plumbing,
-    uniformly across the interactive/one-shot/script paths.
-    """
-    return f"__jaz_settings__({text!r}, globals())"
-
-
 # ---------------------------------------------------------------------------
-# ASCII-art banner (moved verbatim from examples/interactive_repl.py so this
-# module is the single source of truth for the banner; the example imports it back).
+# The header's taglines (the header itself is `jaz._console_header`)
 # ---------------------------------------------------------------------------
-class Colors:
-    RESET = "\033[0m"
-    BOLD = "\033[1m"
-    # Bright colors
-    CYAN = "\033[96m"
-    MAGENTA = "\033[95m"
-    YELLOW = "\033[93m"
-    GREEN = "\033[92m"
-    BLUE = "\033[94m"
-    RED = "\033[91m"
-    WHITE = "\033[97m"
-    # Rainbow sequence for animation
-    RAINBOW = ["\033[91m", "\033[93m", "\033[92m", "\033[96m", "\033[94m", "\033[95m"]
-
-
 FLAVOR_TEXTS = [
     "As seen on TV!",
     "The new coding experience",
@@ -1481,122 +1526,6 @@ FLAVOR_TEXTS = [
     "Because copy-paste from ChatGPT was too slow",
     "It's actually Just Alex Zhang (JAZ)!",
 ]
-
-
-# Each letter as separate art for individual coloring
-LETTER_J = [
-    r"     ██╗",
-    r"     ██║",
-    r"     ██║",
-    r"██   ██║",
-    r"╚█████╔╝",
-    r" ╚════╝ ",
-]
-
-LETTER_A = [
-    r" █████╗ ",
-    r"██╔══██╗",
-    r"███████║",
-    r"██╔══██║",
-    r"██║  ██║",
-    r"╚═╝  ╚═╝",
-]
-
-LETTER_Z = [
-    r"███████╗",
-    r"╚══███╔╝",
-    r"  ███╔╝ ",
-    r" ███╔╝  ",
-    r"███████╗",
-    r"╚══════╝",
-]
-
-
-def print_colored_ascii() -> None:
-    """Print the ASCII art with vertical gradient colors per letter."""
-    print()
-
-    # Vertical gradients for each letter (top to bottom)
-    j_gradient = [
-        "\033[38;5;51m",  # bright cyan
-        "\033[38;5;50m",
-        "\033[38;5;49m",
-        "\033[38;5;48m",
-        "\033[38;5;47m",
-        "\033[38;5;46m",  # bright green
-    ]
-
-    a_gradient = [
-        "\033[38;5;201m",  # bright magenta
-        "\033[38;5;200m",
-        "\033[38;5;199m",
-        "\033[38;5;198m",
-        "\033[38;5;197m",
-        "\033[38;5;196m",  # red
-    ]
-
-    z_gradient = [
-        "\033[38;5;226m",  # bright yellow
-        "\033[38;5;220m",
-        "\033[38;5;214m",
-        "\033[38;5;208m",
-        "\033[38;5;202m",
-        "\033[38;5;196m",  # red/orange
-    ]
-
-    # Print line by line, combining all letters horizontally
-    for row_idx in range(6):
-        line = ""
-        # J with vertical gradient
-        line += f"{Colors.BOLD}{j_gradient[row_idx]}{LETTER_J[row_idx]}{Colors.RESET}"
-        line += " "
-        # A with vertical gradient
-        line += f"{Colors.BOLD}{a_gradient[row_idx]}{LETTER_A[row_idx]}{Colors.RESET}"
-        line += " "
-        # Z with vertical gradient
-        line += f"{Colors.BOLD}{z_gradient[row_idx]}{LETTER_Z[row_idx]}{Colors.RESET}"
-        print(f"    {line}")
-
-    # Decorative underline. Plain box-drawing characters: the colour is the SGR code below,
-    # not markup in the string — an earlier `·bg~═══~dy·` spelling carried colour-tag syntax
-    # from some other renderer, which this print has no interpreter for, so the banner's last
-    # line showed the tags verbatim.
-    underline = "═" * 31
-    print(f"    {Colors.BOLD}\033[38;5;93m{underline}{Colors.RESET}")
-    print()
-
-
-def animate_flavor_text(text: str) -> None:
-    """Print flavor text with a rainbow typing animation."""
-    padding = "  "
-    sys.stdout.write(padding)
-    sys.stdout.flush()
-
-    for i, char in enumerate(text):
-        color = Colors.RAINBOW[i % len(Colors.RAINBOW)]
-        sys.stdout.write(f"{Colors.BOLD}{color}{char}{Colors.RESET}")
-        sys.stdout.flush()
-        time.sleep(0.03)
-
-    # Final shimmer effect
-    time.sleep(0.2)
-    for _ in range(2):
-        # Shift colors
-        sys.stdout.write("\r" + padding)
-        for i, char in enumerate(text):
-            color = Colors.RAINBOW[(i + 1) % len(Colors.RAINBOW)]
-            sys.stdout.write(f"{Colors.BOLD}{color}{char}{Colors.RESET}")
-        sys.stdout.flush()
-        time.sleep(0.1)
-
-        sys.stdout.write("\r" + padding)
-        for i, char in enumerate(text):
-            color = Colors.RAINBOW[(i + 2) % len(Colors.RAINBOW)]
-            sys.stdout.write(f"{Colors.BOLD}{color}{char}{Colors.RESET}")
-        sys.stdout.flush()
-        time.sleep(0.1)
-
-    print("\n")
 
 
 # ---------------------------------------------------------------------------
@@ -1613,23 +1542,227 @@ _SPINNER_FRAMES = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"
 _LABEL_WAITING = "waiting for response"
 _LABEL_RETRYING = "retrying"
 
-# Progress-display SGR codes. The problem these solve: the REPL prints an action's captured
-# stdout to the same tty, plainly, *between* the code line and the ✓/✗ line — so with no
-# marking a command and its output are the same default-coloured text and blur together.
-# The fix is a left **rail**: every command line carries a bright-cyan `│ ` gutter, so the
-# code reads as one bordered block; the plain (un-guttered) output beneath it is then
-# unmistakably "the output", and the ✓/✗ closes the block in the same column as the rail.
+# How a step is told from what it printed. The REPL prints an action's captured stdout to the
+# same tty, plainly, *between* the code line and the ✓/✗ line — so with no marking a command
+# and its output are the same default-coloured text and blur together. The fix is a left
+# **rail**: every command line carries a `│ ` gutter, so the code reads as one bordered
+# block; the plain (un-guttered) output beneath it is then unmistakably "the output", and the
+# ✓/✗ closes the block in the same column as the rail.
 # (Chose a rail over colouring the code itself: a flat accent over arbitrary Python is
 # noisy and low-contrast on light terminals, whereas a one-glyph gutter distinguishes
 # without touching the code's own legibility.)
 _SGR_RESET = "\033[0m"
-_SGR_DIM = "\033[2m"
-# Colour codes sourced from the module's `Colors` table (single source of truth) but kept as
-# their own module constants here, co-located with the `_LABEL_*`/`_SGR_*` progress literals
-# they're used beside.
-_CMD_RAIL = f"{Colors.CYAN}│{Colors.RESET} "  # bright-cyan bar + space: marks agent command lines
-_MARK_OK = f"{Colors.GREEN}✓{Colors.RESET}"
-_MARK_ERR = f"{Colors.RED}✗{Colors.RESET}"
+_SGR_BOLD = "\033[1m"
+# Whose line it is. Implementation choices, not decided by the user, who asked (2026-11-21)
+# that commands, outputs and other messages be told apart "like in claude code", after the
+# way other agent CLIs do it:
+#
+# - The user's line has what they typed in bold, and no fill behind it. Codex marks the
+#   user's message with a bold `› ` on a fill it blends from the terminal's background, and
+#   leaves the fill out when it knows neither that background nor of more colours than the
+#   terminal's own 16
+#   (https://github.com/openai/codex/blob/ccf9be8cc458bd6b8336fe84d68d8893f2691a5e/codex-rs/tui/src/history_cell/messages.rs#L285-L328,
+#   .../codex-rs/tui/src/style.rs#L102-L127 at the same commit).
+# - The agent's text answer is under a mark, its other lines indented to the mark's text and
+#   its Markdown rendered (`_answer_block`), as Codex puts an answer under `• `
+#   (.../codex-rs/tui/src/history_cell/messages.rs#L717-L738), with a blank line after it.
+#
+# The colours themselves are the website's (`jaz._console_theme`, which says which kind of
+# text takes which), and each is read from the theme when the text is written, since the
+# theme is chosen when a session starts and not when this module is imported.
+_ANSWER_MARK = "● "
+_ANSWER_HANG = "  "
+#: The narrowest an answer is wrapped to, however narrow the terminal.
+_ANSWER_MIN_WIDTH = 20
+
+
+# TODO(#1896): the step display's rail, marks and dimmed text (`_muted`, `_cmd_rail` and
+# `_mark`) are written in their colours whatever `NO_COLOR` says.
+def _muted(text: str) -> str:
+    """``text`` as what is beside the point: a step's number and time, a hint."""
+    return theme.paint("muted", text) if text else ""
+
+
+def _cmd_rail() -> str:
+    """The bar and space that mark an agent's command lines."""
+    return f"{theme.paint('mark', '│')} "
+
+
+def _mark(ok: bool) -> str:
+    """The ✓ or ✗ that closes a step, or says what the user asked for was done."""
+    return theme.paint("mark", "✓") if ok else theme.paint("error", "✗")
+
+
+_SGR_SEQUENCE = re.compile(r"\x1b\[[0-9;]*m")
+
+#: How much of one step's output ``/steps`` shows; the rest is replaced by an omission marker.
+_STEP_OUTPUT_CAP = 2000
+
+#: The rows a prompt turn's display leaves free under a step's code when it makes room for
+#: the step: its closing mark, the row the cursor is on, and two for a question it may ask.
+_ROWS_KEPT_FREE = 4
+
+
+@dataclass
+class _Step:
+    """One code action of a turn, kept for ``/steps``."""
+
+    depth: int
+    iteration: int
+    code: str
+    #: ``None`` until the step ends; it stays ``None`` when the turn was cut off inside it.
+    ok: bool | None = None
+    seconds: float | None = None
+    #: What the step showed the agent.
+    output: str = ""
+    #: The invoke the step is one of, and the step whose code started that invoke (its
+    #: invoke and its iteration): ``None`` for a step of the turn's own invoke. The
+    #: full-screen view folds a sub-agent's steps under that step by them.
+    invoke_id: str = ""
+    started_by: tuple[str, int] | None = None
+
+
+def _displayable(line: str) -> str:
+    """``line`` with a tab as four spaces and every other character that does not print as its
+    escape (``\\x1b``)."""
+    # Text an agent wrote goes to the user's terminal, where a raw escape sequence could move
+    # the cursor or redraw a line, which the row count behind the contraction (`_rows_above`)
+    # could not follow either.
+    return "".join(
+        ch
+        if ch.isprintable()
+        else "    "
+        if ch == "\t"
+        else ch.encode("unicode_escape").decode("ascii")
+        for ch in line
+    )
+
+
+def _char_columns(ch: str) -> int:
+    """The terminal columns ``ch`` takes, erring low where terminals differ: none when it can
+    be drawn onto the character before it, two when it is wide, else one."""
+    # Low, because the count this feeds (`_rows_above`) clears a line above the turn when it
+    # comes out a row too high. Zero for every mark (category M*), for the Hangul vowels and
+    # finals that join the syllable before them (U+1160-U+11FF, U+D7B0-U+D7FF) and for the
+    # emoji skin-tone modifiers (U+1F3FB-U+1F3FF). Not low for a wide character the terminal's
+    # own tables do not know yet, which it may draw in one column (see `ConsoleProgress`).
+    code = ord(ch)
+    if (
+        unicodedata.category(ch).startswith("M")
+        or 0x1160 <= code <= 0x11FF
+        or 0xD7B0 <= code <= 0xD7FF
+        or 0x1F3FB <= code <= 0x1F3FF
+    ):
+        return 0
+    return 2 if unicodedata.east_asian_width(ch) in "WF" else 1
+
+
+def _rows_above(pieces: Iterable[tuple[str, int]]) -> int:
+    """How many rows lie above the cursor after each ``(text, columns)`` piece is written in
+    turn, from the start of a row, on a terminal ``columns`` wide at that moment."""
+    # A character that does not fit starts the next row, so a line exactly as wide as the
+    # terminal stays on one row until something follows it. Assumed of the user's terminal,
+    # not checked against one: a terminal that wraps on filling the last column instead would
+    # keep one row of the display on screen per such line.
+    rows = col = 0
+    for text, columns in pieces:
+        for ch in text:
+            if ch == "\n":
+                rows += 1
+                col = 0
+            elif ch == "\r":
+                col = 0
+            else:
+                width = _char_columns(ch)
+                if col + width > columns:
+                    rows += 1
+                    col = 0
+                col += width
+    return rows
+
+
+def _step_rails(depth: int, iteration: int) -> tuple[str, str]:
+    """What precedes a step's first code line and each later one."""
+    # Rail + muted iteration tag, then the code in the terminal's default foreground:
+    # the command is what the user reads, so the rail — not faintness — is what sets it apart.
+    # Continuation lines repeat the rail and hang under the first code column, not under the
+    # `[n] ` tag, so the whole multi-line command reads as one bordered block.
+    rail = f"{'  ' * (depth - 1)}{_cmd_rail()}"
+    tag = f"[{iteration}] "
+    return f"{rail}{_muted(tag)}", f"{rail}{' ' * len(tag)}"
+
+
+def _step_mark(step: _Step) -> str:
+    """The line that closes a step's block: ✓ or ✗ and how long it ran."""
+    indent = "  " * (step.depth - 1)
+    if step.ok is None:
+        return f"{indent}{_muted('(did not finish)')}"
+    # Mark sits in the same column as the command rail above it, closing the block.
+    elapsed = "" if step.seconds is None else f" ({step.seconds:.1f}s)"
+    return f"{indent}{_mark(step.ok)}{_muted(elapsed)}"
+
+
+def _render_steps(steps: Sequence[_Step]) -> str:
+    """``steps`` as ``/steps`` prints them: each one's code, what it showed the agent
+    (up to ``_STEP_OUTPUT_CAP`` characters) and its closing mark."""
+    lines: list[str] = []
+    for step in steps:
+        first, hang = _step_rails(step.depth, step.iteration)
+        code = [_displayable(line) for line in step.code.splitlines()] or [""]
+        lines.append(first + f"\n{hang}".join(code))
+        if step.output.strip():
+            shown, _ = abbreviate_string(step.output.strip("\n"), _STEP_OUTPUT_CAP)
+            indent = "  " * step.depth
+            lines.extend(
+                f"{indent}{theme.paint('muted', _displayable(line))}"
+                for line in shown.split("\n")
+            )
+        lines.append(_step_mark(step))
+    return "\n".join(lines)
+
+
+def _steps_code(steps: Sequence[_Step]) -> str:
+    """The code of ``steps`` as one block: each step's in the order they ran, a blank line
+    between one step's and the next's."""
+    return "\n\n".join(step.code.strip("\n") for step in steps)
+
+
+#: What marks a line of a step's output in :func:`_steps_record`.
+_OUTPUT_PREFIX = "#>"
+
+
+def _steps_record(steps: Sequence[_Step]) -> str:
+    """The code of ``steps`` and what each showed the agent, as one block that reads as
+    Python: each step under a comment that numbers it, and its output under its code as
+    ``#>`` comments, a character that does not print shown as its escape. The code is as
+    the agent wrote it, so the step a turn answers with has its ``return`` at the top
+    level."""
+    # Implementation choice, not decided by the user, who asked (2026-11-25) for "both code
+    # and stdout for the all steps combined (in some neat format)": output as comments keeps
+    # what a step printed from being read as code, and `#>` tells it from a comment the
+    # code has itself. Each line of output goes through `_displayable`, as `/steps` shows
+    # it: a carriage return is a line break to Python, and would end the comment.
+    blocks = []
+    for number, step in enumerate(steps, 1):
+        notes = [f"depth {step.depth}"] if step.depth > 1 else []
+        if step.ok is not True:
+            notes.append("raised" if step.ok is False else "did not finish")
+        note = f" ({', '.join(notes)})" if notes else ""
+        lines = [f"# --- step {number}{note} ---", step.code.strip("\n")]
+        if step.output.strip():
+            lines += [
+                f"{_OUTPUT_PREFIX} {_displayable(line)}".rstrip()
+                for line in step.output.strip("\n").split("\n")
+            ]
+        blocks.append("\n".join(lines))
+    return "\n\n".join(blocks)
+
+
+def _steps_label(steps: Sequence[_Step], took: str) -> str:
+    """What a finished turn's steps contract to: how many there were, then ``took``
+    (:meth:`ConsoleProgress._elapsed`)."""
+    return f"● {len(steps)} step{'' if len(steps) == 1 else 's'}{took}"
+
 
 # ConsoleProgress instances whose activation scope (`with hook:` in main's ExitStack) is
 # currently live — maintained by setup()/teardown(). Exists for exactly one caller:
@@ -1649,8 +1782,9 @@ _ACTIVE_PROGRESS: list[ConsoleProgress] = []
 def _finish_progress_turns() -> None:
     """Stop every active :class:`ConsoleProgress` spinner — the end-of-line backstop.
 
-    Called (in a ``finally``) by :meth:`JazConsole.runcode` and :func:`_run_source`, the
-    two places a console turn ends — normally *or* by exception. In almost every case the
+    Called (in a ``finally``) by :meth:`JazConsole._guarded`, which every console line and
+    every step of a sigil runs through, so it runs however a turn ends — normally *or* by
+    exception. In almost every case the
     spinner is already stopped (the ``*Exit`` events fire on every path, the
     abnormal arms included), so this is a cheap no-op; it remains the one stop that does
     not depend on the exit-emit itself surviving (a Ctrl-C landing during the emit, a
@@ -1660,11 +1794,45 @@ def _finish_progress_turns() -> None:
         progress.finish_turn()
 
 
+def _begin_progress_turns() -> None:
+    """Tell the live step display a prompt turn starts (see
+    :meth:`ConsoleProgress.begin_turn`)."""
+    for progress in list(_ACTIVE_PROGRESS):
+        progress.begin_turn()
+
+
+def _contract_progress_turns() -> None:
+    """Contract what a prompt turn displayed (see :meth:`ConsoleProgress.contract_turn`)."""
+    for progress in list(_ACTIVE_PROGRESS):
+        progress.contract_turn()
+
+
+def _note_terminal_output(text: str) -> None:
+    """Tell the live step display that ``text`` reached its terminal from outside it (the
+    answer the user typed to a question)."""
+    for progress in list(_ACTIVE_PROGRESS):
+        progress.note_output(text)
+
+
+@contextmanager
+def _question_on_screen(prompt: str) -> Iterator[None]:
+    """Tell the live step display that the question ``prompt`` is on its terminal and, for
+    the length of the block, waiting for its answer."""
+    displays = list(_ACTIVE_PROGRESS)
+    for progress in displays:
+        progress.note_output(prompt, questions=1)
+    try:
+        yield
+    finally:
+        for progress in displays:
+            progress.note_output("", questions=-1)
+
+
 class ConsoleProgress(Hook):
     """Console UI hook: live progress while an ``invoke`` runs.
 
     Fixes the console's "silent while working" problem (settled with the user, who chose
-    this UX over static status lines): before this hook, ``> some prompt`` printed nothing
+    this UX over static status lines): before this hook, ``% some prompt`` printed nothing
     until the final result, so a multi-iteration invoke looked hung.
 
     What the user sees, per agent turn:
@@ -1675,7 +1843,33 @@ class ConsoleProgress(Hook):
     - each code action the agent produces, revealed with a fast **typewriter** animation,
       prefixed by its iteration number and indented by ``depth - 1`` (nested invokes nest
       visually);
-    - a compact ``✓``/``✗`` + elapsed-seconds line after each execution.
+    - a compact ``✓``/``✗`` + elapsed-seconds line after each execution;
+    - with ``contract``, one summary line in place of all of the above once a ``%`` or ``<-``
+      turn ends (``● 3 steps · 9.8s · /steps shows them``). Steps run by a Python line that
+      calls ``jaz.invoke`` stay on screen, since the line's own output follows them.
+
+    The steps of the last console line that had any are kept in ``last_steps``, and ``/steps``
+    prints them again (:func:`_render_steps`).
+
+    The contraction moves the cursor up by the rows the turn's display took and clears from
+    there to the end of the screen. The rows are counted from what this hook wrote or was told
+    about (:meth:`note_output`). Output that reaches the terminal some other way during the
+    turn — a subprocess the agent started, a warning on stderr — is not counted: that many
+    rows from the top of the turn's display stay on screen, and everything below them is
+    cleared, the uncounted output included. The count errs low wherever terminals differ, with
+    one known exception: a wide character newer than the terminal's own width tables may be
+    drawn in one column and is counted as two, and a line of them that wraps in the count
+    but not on screen costs the row above the turn.
+
+    Rows that have scrolled off the top of the screen cannot be cleared, so a prompt turn's
+    display is kept within the screen. When the next step would not fit under what the turn
+    has shown, the steps so far are replaced by ``● 6 steps so far · 30.2s`` first; a step
+    taller than the screen shows its first lines and ``… 37 more lines``. ``/steps`` has all
+    of it. The room is judged when a step starts, so rows that come later than that can
+    still push the display off the top and stay behind in the scrollback: steps typed at the
+    same time by invokes on several threads, a window made shorter while the turn runs, a
+    question that takes more than two rows. So can a step that starts while a question waits
+    for its answer, since nothing is cleared from under the question.
 
     The final result still arrives via the console's normal ``single``-mode displayhook —
     this hook is a pure observer (every handler returns ``[]``) and needs no coordination
@@ -1718,7 +1912,39 @@ class ConsoleProgress(Hook):
         max_typing_time: Cap on the total reveal time of one code block, so a long block
             speeds up instead of dragging (per-char delay is
             ``min(char_delay, max_typing_time / len(code))``).
+        contract: Replace a finished prompt turn's steps with one summary line (see above).
     """
+
+    # Executive call (user, 2026-11-20): the steps contract once the turn finishes, with a way
+    # to expand them, "how claude code cli does it"; live they are shown in full, the last one
+    # included. Chosen over shortening only the final `return "..."` step and over leaving
+    # every step on screen, where a long answer appeared twice (as the last step's code, then
+    # as the result).
+    # Implementation choices, not decided by the user: the way to expand is the `/steps`
+    # command; it also shows each step's output, which the live display never did; only the
+    # interactive session contracts (a `-c` or script run has no prompt to type `/steps` at);
+    # a failed or interrupted turn contracts like any other; and only a prompt turn contracts,
+    # because the clear takes everything below the display's first row, which for
+    # `print(jaz.invoke(...))` is the line's own output.
+    #
+    # The count is biased low, since a row too many clears a line above the turn. Characters
+    # count at the least width terminals give them (`_char_columns`, which names the
+    # exception). The rows are the fewer of two counts: each piece wrapped at the terminal's
+    # width when it was written, which is what a terminal that keeps its lines on a resize
+    # shows, and all of it wrapped at the width now, which is what one that re-wraps them
+    # shows. And every write to the terminal, a spinner frame included, is recorded under the
+    # lock it is written under, so the record is the sequence the terminal received even when
+    # agent code runs invokes on several threads: a frame returns the cursor to the start of
+    # its row in the middle of another thread's line, and a record without it wrapped that
+    # line where the screen had not (found in review, with a thread pool of sub-invokes).
+    #
+    # Keeping the display within the screen (`_make_room`) is an implementation choice, not
+    # decided by the user: a seven-step turn in a window it outgrew left its first step and a
+    # half above the summary line (observed live, 2026-11-20). Chosen over leaving the
+    # contraction off for a tall turn, where the steps the user asked to have contracted stay,
+    # and over one line per finished step, which outgrows the screen as well. Whether a step
+    # fits is judged with the higher of the two row counts and `_ROWS_KEPT_FREE` to spare,
+    # where the clear uses the lower: too early a summary costs nothing.
 
     # The abnormal arm exists because #892 made the exit events fire while an exception is
     # unwinding, not only on the clean path.
@@ -1729,6 +1955,7 @@ class ConsoleProgress(Hook):
         stream: TextIO | None = None,
         char_delay: float = 0.0015,
         max_typing_time: float = 0.25,
+        contract: bool = False,
     ) -> None:
         # Bound at construction for capture immunity — see the class docstring, point 1.
         self._out: TextIO = stream if stream is not None else sys.stdout
@@ -1754,9 +1981,117 @@ class ConsoleProgress(Hook):
         # Guards _thread/_stop transitions: handlers run on the invoke's thread, but a
         # nested invoke's events and the backstops can interleave start/stop calls.
         self._lock = threading.Lock()
-        # (invoke_id, iteration) -> monotonic start time, for the ✓/✗ elapsed display.
-        # Keyed per invoke so nested invokes' iterations can't collide.
-        self._exec_started: dict[tuple[str, int], float] = {}
+        # (invoke_id, iteration) -> the running step and its monotonic start time. Keyed per
+        # invoke so nested invokes' iterations can't collide.
+        self._exec_started: dict[tuple[str, int], tuple[float, _Step]] = {}
+        # invoke_id -> the step whose code started that invoke (`_Step.started_by`).
+        self._started_by: dict[str, tuple[str, int]] = {}
+        self._contract = contract
+        #: The steps of the last console line that had any, for ``/steps``.
+        self.last_steps: list[_Step] = []
+        self._turn: list[_Step] = []
+        self._turn_started: float | None = None
+        # What this line's display has put on the terminal so far: each piece without its
+        # colour codes, with the terminal's width when it was written. The lock is held
+        # across each write and its record (see the comment under the class docstring).
+        self._shown: list[tuple[str, int]] = []
+        self._display_lock = threading.Lock()
+        # Whether the line is a prompt turn, whose display `contract_turn` will clear.
+        self._prompt_turn = False
+        # Questions on the terminal that wait for an answer (see `_question_on_screen`).
+        self._open_questions = 0
+
+    # -- what is on screen ---------------------------------------------------
+    def _emit(self, text: str, shows: str | None = None) -> None:
+        """Write ``text`` and record what it shows: ``shows``, or ``text`` without its colour
+        codes."""
+        with self._display_lock:
+            self._out.write(text)
+            self._record(_SGR_SEQUENCE.sub("", text) if shows is None else shows)
+
+    def _record(self, visible: str) -> None:
+        columns = shutil.get_terminal_size().columns
+        # A spinner frame drawn over the one before it leaves the count where that one did,
+        # so only the last is kept: with every frame on record, a step after twenty minutes
+        # of waiting took 0.3 s to start (measured in review).
+        if visible.startswith("\r") and self._shown:
+            last = self._shown[-1]
+            if (
+                last[0].startswith("\r")
+                and last[1] == columns
+                and not _rows_above([last])
+            ):
+                self._shown.pop()
+        self._shown.append((visible, columns))
+
+    def note_output(self, text: str, *, questions: int = 0) -> None:
+        """Record ``text``, written to this display's terminal by something else.
+        ``questions`` is the change in how many questions on it wait for an answer."""
+        if self._enabled:
+            with self._display_lock:
+                self._open_questions += questions
+                if text:
+                    self._record(text)
+
+    def _replace(self, shown: Sequence[tuple[str, int]], summary: str) -> None:
+        """Clear what ``shown`` put on the terminal and write ``summary`` in its place."""
+        width_now = shutil.get_terminal_size().columns
+        rows = min(
+            _rows_above(shown), _rows_above((text, width_now) for text, _ in shown)
+        )
+        # Back to the row the display began on, clear from there down, and summarise.
+        up = f"\x1b[{rows}A" if rows else ""
+        self._out.write(f"\r{up}\x1b[J{_muted(summary)}\n")
+        self._out.flush()
+
+    def _elapsed(self) -> str:
+        started = self._turn_started
+        return "" if started is None else f" · {time.monotonic() - started:.1f}s"
+
+    def _make_room(
+        self, first: str, hang: str, lines: list[str]
+    ) -> tuple[list[str], int]:
+        """Make a step's code fit on screen under what the turn has shown: summarise the
+        steps so far when it would not, and return the lines to show with how many are left
+        out because the step alone is taller than the screen."""
+        size = shutil.get_terminal_size()
+        rails = (_SGR_SEQUENCE.sub("", first), _SGR_SEQUENCE.sub("", hang))
+        heights = [
+            _rows_above([(rails[bool(i)] + line, size.columns)]) + 1
+            for i, line in enumerate(lines)
+        ]
+        # The steps still running (this one's parents, when it is a sub-invoke's) each close
+        # with a mark row below it.
+        room = max(size.lines - _ROWS_KEPT_FREE, 2) - len(self._exec_started)
+        with self._display_lock:
+            if self._open_questions:
+                # Nothing is cleared from under a question the user has yet to answer.
+                return lines, 0
+            used = max(
+                _rows_above(self._shown),
+                _rows_above((text, size.columns) for text, _ in self._shown),
+            )
+            if self._turn and used + sum(heights) > room:
+                count = f"{len(self._turn)} step{'' if len(self._turn) == 1 else 's'}"
+                summary = f"● {count} so far{self._elapsed()}"
+                self._replace(self._shown, summary)
+                self._shown = []
+                self._record(f"{summary}\n")
+                used = 1
+        if used + sum(heights) <= room:
+            return lines, 0
+        # The step alone is too tall: its first lines, with a row kept for the note that
+        # says how many are left out.
+        room -= used + 1
+        kept = 0
+        while kept < len(lines) and sum(heights[: kept + 1]) <= room:
+            kept += 1
+        if kept:
+            return lines[:kept], len(lines) - kept
+        # Not even the first line fits. Half the columns' worth of characters does, whatever
+        # their widths.
+        fits = max(room * size.columns // 2 - len(rails[0]) - 1, 1)
+        return [lines[0][:fits] + "…"], len(lines) - 1
 
     # -- spinner -----------------------------------------------------------
     def _spin(self, indent: str, stop: threading.Event) -> None:
@@ -1767,7 +2102,8 @@ class ConsoleProgress(Hook):
             frame = _SPINNER_FRAMES[i % len(_SPINNER_FRAMES)]
             # Erase the line before each redraw: labels vary in length across phases, so a
             # shorter one (e.g. "running") must not leave the tail of a longer one behind.
-            self._out.write(f"\r\x1b[2K{indent}{frame} {self._label}…")
+            drawn = f"{indent}{frame} {self._label}…"
+            self._emit(f"\r\x1b[2K{drawn}", shows=f"\r{drawn}")
             self._out.flush()
             i += 1
             if stop.wait(0.08):
@@ -1804,7 +2140,8 @@ class ConsoleProgress(Hook):
         # lands before the clear rather than an immortal orphan.
         thread.join(timeout=0.5)
         self._thread = None
-        self._out.write("\r\x1b[2K")  # carriage return + ANSI erase-line (tty-gated)
+        # carriage return + ANSI erase-line (tty-gated)
+        self._emit("\r\x1b[2K", shows="\r")
         self._out.flush()
 
     # -- typewriter --------------------------------------------------------
@@ -1815,17 +2152,25 @@ class ConsoleProgress(Hook):
         if delay is None:
             delay = min(self._char_delay, self._max_typing_time / max(len(text), 1))
         if delay <= 0:
-            self._out.write(text)
+            self._emit(text)
         else:
             for char in text:
-                self._out.write(char)
+                self._emit(char)
                 self._out.flush()
                 time.sleep(delay)
         self._out.flush()
 
     # -- handlers (pure observer: every handler returns no effects) ---------
+    def on_invoke_enter(self, event: InvokeEnter) -> list[Effect]:
+        parent, iteration = event.parent_invoke_id, event.parent_repl_iteration
+        if parent is not None and iteration is not None:
+            self._started_by[event.invoke_id] = (parent, iteration)
+        return []
+
     def on_llm_query_enter(self, event: LLMQueryEnter) -> list[Effect]:
         if self._enabled:
+            if self._turn_started is None:
+                self._turn_started = time.monotonic()
             self._start_spinner(event.depth, _LABEL_WAITING)
         return []
 
@@ -1855,18 +2200,24 @@ class ConsoleProgress(Hook):
         # Defensive stop: LLMQueryExit fires on every path now (#892), but its handler can
         # be skipped if the exit-emit itself failed (guarded-close errors are swallowed).
         self._stop_spinner()
-        self._exec_started[(event.invoke_id, event.iteration)] = time.monotonic()
-        indent = "  " * (event.depth - 1)
-        prefix = f"[{event.iteration}] "
-        # Rail + dim iteration tag, then the code in the terminal's default foreground (not
-        # dim): the command is what the user reads, so the rail — not faintness — is what
-        # sets it apart from the output beneath.
-        rail = f"{indent}{_CMD_RAIL}"
-        self._out.write(f"{rail}{_SGR_DIM}{prefix}{_SGR_RESET}")
-        # Continuation lines repeat the rail and hang under the first code column, not under
-        # the `[n] ` tag, so the whole multi-line command reads as one bordered block.
-        hang = f"{rail}{' ' * len(prefix)}"
-        lines = event.code.splitlines() or [""]
+        now = time.monotonic()
+        if self._turn_started is None:
+            self._turn_started = now
+        step = _Step(
+            event.depth,
+            event.iteration,
+            event.code,
+            invoke_id=event.invoke_id,
+            started_by=self._started_by.get(event.invoke_id),
+        )
+        first, hang = _step_rails(event.depth, event.iteration)
+        lines = [_displayable(line) for line in event.code.splitlines()] or [""]
+        left_out = 0
+        if self._prompt_turn and self._contract:
+            lines, left_out = self._make_room(first, hang, lines)
+        self._turn.append(step)
+        self._exec_started[(event.invoke_id, event.iteration)] = (now, step)
+        self._emit(first)
         # Typewrite only the visible code; write each continuation rail directly (like the
         # first-line rail above) rather than letting it ride through the typewriter. The rail
         # is ~9 invisible ANSI bytes per line; typing those would (1) make continuation rails
@@ -1877,9 +2228,12 @@ class ConsoleProgress(Hook):
         delay = min(self._char_delay, self._max_typing_time / max(visible, 1))
         for i, line in enumerate(lines):
             if i:
-                self._out.write(f"\n{hang}")
+                self._emit(f"\n{hang}")
             self._typewriter(line, delay)
-        self._out.write("\n")
+        if left_out:
+            more = f"… {left_out} more line{'' if left_out == 1 else 's'}"
+            self._emit(f"\n{hang}{_muted(more)}")
+        self._emit("\n")
         self._out.flush()
         # No spinner while the code runs. The code is already on screen, so a slow command
         # (a long shell build, a nested invoke) reads as "the last thing printed" without
@@ -1894,21 +2248,23 @@ class ConsoleProgress(Hook):
         if not self._enabled:
             return []
         self._stop_spinner()  # defensive: exec runs no spinner of its own; clears a leak
-        start = self._exec_started.pop((event.invoke_id, event.iteration), None)
-        elapsed = "" if start is None else f" ({time.monotonic() - start:.1f}s)"
+        started = self._exec_started.pop((event.invoke_id, event.iteration), None)
+        if started is None:
+            # An exit with no enter seen (the hook was entered mid-turn): still marked.
+            step = _Step(event.depth, event.iteration, "")
+        else:
+            step = started[1]
+            step.seconds = time.monotonic() - started[0]
         # `exception` via getattr: ExecResult is a union and the `Return` member has no
         # `exception` field (a return IS a clean success). Continue-with-exception is a
         # recoverable error the agent will iterate on — still shown as ✗ so the user sees
         # that the action failed. A non-completed exit (#892: the span unwound before a
         # result existed) is likewise a ✗ — the timing pop and spinner stop above are
         # cleanup and run on every outcome.
-        ok = isinstance(event.outcome, Completed) and (
-            getattr(event.outcome.result, "exception", None) is None
-        )
-        # Mark sits in the same column as the command rail above it, closing the block.
-        mark = _MARK_OK if ok else _MARK_ERR
-        indent = "  " * (event.depth - 1)
-        self._out.write(f"{indent}{mark}{_SGR_DIM}{elapsed}{_SGR_RESET}\n")
+        result = event.outcome.result if isinstance(event.outcome, Completed) else None
+        step.ok = result is not None and getattr(result, "exception", None) is None
+        step.output = getattr(result, "output", "") or ""
+        self._emit(f"{_step_mark(step)}\n")
         self._out.flush()
         return []
 
@@ -1921,7 +2277,8 @@ class ConsoleProgress(Hook):
 
     # -- turn/scope lifecycle ------------------------------------------------
     def finish_turn(self) -> None:
-        """End-of-console-line cleanup: stop the spinner, drop per-turn timing state.
+        """End-of-console-line cleanup: stop the spinner, drop per-line state, and keep the
+        line's steps (if it had any) for ``/steps``. What it displayed stays on screen.
 
         Called via :func:`_finish_progress_turns` after every console line. This is the
         stop path that is *guaranteed* to run when an invoke dies exceptionally
@@ -1929,7 +2286,35 @@ class ConsoleProgress(Hook):
         stop it, but this backstop does not depend on them; see the class docstring.
         """
         self._stop_spinner()
+        self._close_turn()
+
+    def begin_turn(self) -> None:
+        """Start a prompt turn, which :meth:`contract_turn` ends: until then the display is
+        kept within the screen, so that all of it can be cleared."""
+        self._prompt_turn = True
+
+    def contract_turn(self) -> None:
+        """Replace what a finished prompt turn displayed with one summary line, when this
+        hook contracts; the steps are kept for ``/steps`` either way."""
+        self._stop_spinner()
+        took = self._elapsed()
+        steps, shown = self._close_turn()
+        if not (steps and self._enabled and self._contract):
+            return
+        self._replace(shown, f"{_steps_label(steps, took)} · /steps shows them")
+
+    def _close_turn(self) -> tuple[list[_Step], list[tuple[str, int]]]:
+        """Reset the per-line state; return the line's steps and what it displayed."""
         self._exec_started.clear()
+        self._started_by.clear()
+        self._prompt_turn = False
+        with self._display_lock:
+            shown, self._shown = self._shown, []
+        steps, self._turn = self._turn, []
+        self._turn_started = None
+        if steps:
+            self.last_steps = steps
+        return steps, shown
 
     def setup(self) -> None:
         _ACTIVE_PROGRESS.append(self)
@@ -1945,7 +2330,7 @@ class ConsoleProgress(Hook):
 
 
 # ---------------------------------------------------------------------------
-# Line rewriting: typed sugar -> ordinary Python source
+# Sigil lines: classification and the prompt's t-string
 # ---------------------------------------------------------------------------
 def _as_tstring_literal(text: str) -> str:
     """Splice ``text`` into a well-formed single-quoted ``t"..."`` literal.
@@ -1962,14 +2347,14 @@ def _as_tstring_literal(text: str) -> str:
 
     Escaping ``"`` also escapes quotes *inside* an interpolation expression, so the sugar
     does not support double quotes within ``{...}`` (use single quotes, or explicit
-    ``invoke(t"...")``); see the module docstring's known limitations.
+    ``jaz.invoke(task=t"...")``); see the module docstring's known limitations.
     """
     body = text.replace("\\", "\\\\").replace('"', '\\"').replace("\n", "\\n")
     return f't"{body}"'
 
 
 # Recovery guidance appended after the SyntaxError. Deliberately free of the t-string
-# mechanism: the ``invoke(t"...")`` rewrite is an implementation detail an iJAZ user never
+# mechanism: evaluating the prompt as a t-string is an implementation detail an iJAZ user never
 # sees, so the message names only what they typed (a brace) and how to fix it (#713 review).
 _BRACE_RECOVERY = (
     "Double a literal brace as '{{' or '}}', or write '{expr}' to interpolate a value."
@@ -1983,12 +2368,12 @@ def _tstring_brace_error(text: str) -> tuple[str, int] | None:
     ``"unpaired '}'"``, or ``"empty '{}'"`` — whichever applies); ``index`` is the 0-based
     offset of the offending brace, for the caret.
 
-    The console lowers a prompt into ``invoke(t"<text>")`` (see :func:`_as_tstring_literal`),
-    so braces are t-string interpolation syntax. A lone or empty brace — natural when talking
-    *about* code, which is the console's whole purpose — makes the synthesized literal a
+    The console evaluates a prompt as ``t"<text>"`` (see :func:`_as_tstring_literal`), so
+    braces are t-string interpolation syntax. A lone or empty brace — natural when talking
+    *about* code, which is the console's whole purpose — makes that literal a
     ``SyntaxError``. Detect that here (empty ``{}``; an unmatched ``{`` or ``}``) so ``push``
-    can raise a clean, mechanism-free ``SyntaxError`` instead of the raw traceback the
-    synthesized t-string would throw.
+    can raise a clean, mechanism-free ``SyntaxError`` instead of the raw one the t-string
+    would raise.
 
     Conservative by design: it flags only the ``SyntaxError`` shapes and never a well-formed
     ``{expr}`` interpolation (that is a *semantic* surprise — binding an unintended input —
@@ -2037,108 +2422,75 @@ def _tstring_brace_error(text: str) -> tuple[str, int] | None:
     return None
 
 
-def _prompt_source(text: str, target: str | None, return_type: str | None) -> str:
-    """Build the ``__jaz_chat__(...)`` source for a prompt, with optional capture/typing.
-
-    ``__jaz_chat__`` (see :func:`_bind_chat`) forwards to ``invoke`` with the session's
-    conversation history threaded in, and records the turn. The prompt text is passed as
-    the ``task`` input (a t-string), so its ``{var}``
-    interpolations mint sibling inputs via :func:`jaz._templates.normalize_inputs` — ``task``
-    is an ordinary input, not a positional prompt.
-
-    - No ``target``: emit a *bare expression* ``__jaz_chat__(task=t"...")`` so the console's
-      ``single``-mode displayhook prints the result and binds ``_`` (the doc's "printed and
-      bound to ``_``"), exactly mirroring the stdlib console's own ``_``.
-    - With ``target``: emit ``target = __jaz_chat__(...)``; the left-side annotation (if
-      any) *is* the return type — assignment and typing in one operator. The target name
-      also rides along as the ``_target`` keyword (consumed by the wrapper, never an
-      input), so the recorded turn can say which console variable the capture bound.
-
-    Return type is expressed as a positional ``ReturnType(T)`` hook, NOT a
-    ``return_type=`` keyword (removed — passing it now raises ``TypeError``). When the user
-    gives **no annotation** we *omit* ``ReturnType`` entirely, which means "no
-    return-type contract — the agent may return any value, returned unchecked", which is the
-    conversational default the console wants (the displayhook then prints whatever came back).
-    We deliberately do NOT emit ``ReturnType(None)``: that would *enforce* a ``None`` return,
-    so ``> what is 2+2`` would print nothing / loop. An explicit ``x: T <- ...`` emits a
-    leading ``ReturnType(T)`` — leading so ``jaz.invoke``'s typed overload infers ``T``.
-    """
-    # `task` became an ordinary input in #538; the positional ReturnType(T) hook replaced the
-    # return_type= keyword in #528; and omitting it means "no contract" per #568.
-    literal = _as_tstring_literal(text)
-    args = (
-        f"task={literal}" if target is None else f"task={literal}, _target={target!r}"
-    )
-    call = (
-        f"__jaz_chat__({args})"
-        if return_type is None
-        else f"__jaz_chat__(ReturnType({return_type}), {args})"
-    )
-    if target is None:
-        return call
-    return f"{target} = {call}"
-
-
 # A parsed single-line sigil: (kind, target, return_type, text).
-#   kind == "inspect"  -> `?expr`; text is the expression, target/return_type are None.
-#   kind == "settings" -> `% request`; text is the natural-language settings request,
-#                         target/return_type are None.
-#   kind == "prompt"   -> `> ...` or `target [: T] <- ...`; text is the prompt body,
-#                         target/return_type carry the optional capture name/annotation.
+#   kind == "inspect" -> `?expr`; text is the expression, target/return_type are None.
+#   kind == "command" -> `/name args`; text is everything after the `/`, target/return_type
+#                        are None.
+#   kind == "prompt"  -> `% ...` or `target [: T] <- ...`; text is the prompt body,
+#                        target/return_type carry the optional capture name/annotation.
 # `text` is stripped but keeps a trailing `\` intact so callers can detect continuation.
 _ParsedSigil = tuple[str, str | None, str | None, str]
 
 
-def _parse_sigil(line: str) -> _ParsedSigil | None:
+def _parse_sigil(line: str, mode: str | None = None) -> _ParsedSigil | None:
     """Classify one line as a sigil form, or ``None`` if it is plain Python.
 
-    Single source of truth for the ``?``/``>``/``<-`` rules. It deliberately does **not**
-    decide continuation/block behavior — that (a trailing ``\\`` or a bare ``>`` block) is
-    stateful and lives only in :meth:`JazConsole.push`. Everything that needs to recognize a
-    sigil (:func:`_translate_line` for the one-shot/file path, :func:`_is_sugar`, and
-    ``push`` itself) routes through here so the classification can never drift between the
-    interactive and non-interactive paths — the previous duplication was a standing
+    ``mode`` is the mode of an interactive session (:attr:`JazConsole.mode`), and ``None``
+    for a script or a one-shot. In a session ``%`` is not a sigil, in its text mode any line
+    that is not another form is a prompt, and what is entered may be several lines: a
+    prompt's text then runs to the end of them.
+
+    Single source of truth for the ``?``/``/``/``%``/``<-`` rules. It deliberately does
+    **not** decide continuation/block behavior — that (a trailing ``\\`` or a bare ``%``
+    block) is stateful and lives only in :meth:`JazConsole.push`, as does a leading ``!``,
+    which changes the mode. Everything that needs to
+    recognize a sigil (:func:`_run_oneshot`, :func:`_is_sugar`, and ``push`` itself) routes
+    through here so the classification can never drift between
+    the interactive and non-interactive paths — the previous duplication was a standing
     lockstep-edit hazard.
     """
     stripped = line.lstrip()
-    if stripped.startswith("?"):
+    # Several lines entered at once in text mode are a pasted block or a prompt written over
+    # lines, and one prompt whatever its first line starts with: an inspection and a command
+    # are one line. Read line by line, a pasted file that opens with `/*` was a failed
+    # command and then a turn for each line after it.
+    several = mode == "text" and "\n" in line
+    if stripped.startswith("?") and not several:
         # Inspect: print what an agent is shown for the value. Leading
-        # `?` (not IPython's trailing `expr?`) keeps the whole-line rule uniform with `>`/`<-`.
+        # `?` (not IPython's trailing `expr?`) keeps the whole-line rule uniform with `%`/`<-`.
         return ("inspect", None, None, stripped[1:].strip())
-    if stripped.startswith("%"):
-        # Settings helper: `% <natural language>` proposes (and, after confirmation, runs)
-        # a settings snippet — see `jaz_settings`. `%` is collision-free as a line start
-        # (it is a binary operator, so no Python statement can begin with it), the same
-        # guarantee class as `>`/`?`. The sigil itself was an executive call by the user
-        # (chosen over `>?` and a plain `settings()` function) for its IPython-magic
-        # familiarity.
-        return ("settings", None, None, stripped[1:].strip())
-    if stripped.startswith(">"):
+    if (
+        stripped.startswith("/")
+        and not several
+        and not (mode == "text" and _is_path_like_command(line))
+    ):
+        # In text mode a first word with another `/` in it is a path that opens a prompt
+        # (`/etc/hosts: what is in this file?`), the rule `_run_oneshot` gives its reasons
+        # for.
+        #
+        # Slash commands (`/login`, `/logout`, `/model`): the spelling coding agents use for
+        # session commands — Claude Code's `/login`/`/logout`
+        # (https://code.claude.com/docs/en/authentication) and `/model`
+        # (https://code.claude.com/docs/en/settings#when-edits-take-effect), Cursor's `/model`
+        # and `/logout` (https://cursor.com/docs/cli/reference/slash-commands). `/` is a binary
+        # operator, so no Python statement can begin with it: collision-free, like `%` and `?`.
+        return ("command", None, None, stripped[1:].strip())
+    if mode is None and stripped.startswith("%"):
+        # Executive call (user, 2026-10-28): the prompt sigil is the old `>` syntax with `%` in
+        # its place — inline, bare-`%` block and `\` continuation alike. `%` is a binary
+        # operator, so no Python statement can begin with it.
         return ("prompt", None, None, stripped[1:].strip())
-    m = _CAPTURE_RE.match(line)
+    # A capture is read from the first line entered, and the lines after it are more of its
+    # prompt. A script and a one-shot hand over what they always did, which is matched whole.
+    first, newline, rest = line.partition("\n") if mode is not None else (line, "", "")
+    m = _CAPTURE_RE.match(first)
     if m:
         target, rtype, text = m.group(1), m.group(2), m.group(3)
+        text = f"{text}{newline}{rest}"
         return ("prompt", target, rtype.strip() if rtype else None, text.strip())
+    if mode == "text":
+        return ("prompt", None, None, line.strip())
     return None
-
-
-def _translate_line(line: str) -> str | None:
-    """Translate a single typed line into Python source, or ``None`` if it is plain Python.
-
-    Handles the non-continuation forms used by both the one-shot path and the console's
-    simple (single-line) path. Multi-line prompt continuation (a trailing ``\\`` or a bare
-    ``>`` block) is handled by :class:`JazConsole.push`, which assembles the full text and
-    then calls :func:`_prompt_source` directly.
-    """
-    parsed = _parse_sigil(line)
-    if parsed is None:
-        return None
-    kind, target, rtype, text = parsed
-    if kind == "inspect":
-        return f"jprint({text})"
-    if kind == "settings":
-        return _settings_source(text)
-    return _prompt_source(text, target, rtype)
 
 
 def _is_sugar(line: str) -> bool:
@@ -2146,52 +2498,450 @@ def _is_sugar(line: str) -> bool:
     return _parse_sigil(line) is not None
 
 
-def _empty_body_hint(kind: str) -> str:
-    """A short, friendly message for a lone ``?`` / ``>`` (empty inspect/prompt body).
+# A line's kinds of text, in order: each the text with the key of
+# `jaz._console_theme.TOKENS` it is shown as, or `None` for text with no colour of its own.
+_Spans = list[tuple[str | None, str]]
 
-    A bare sigil with no body is almost always a fat-finger, and lowering it verbatim is
-    user-hostile: ``?`` alone becomes ``jprint()`` (``TypeError: missing 1 required
-    positional argument``, printed as a full traceback) and ``>`` alone on the one-shot/file
-    path becomes ``invoke(t"", ...)`` (an empty prompt actually sent to the agent). Callers
+_CAPTURE_START = re.compile(_CAPTURE_HEAD)
+
+
+def _other_mode(mode: str) -> str:
+    """The mode a leading ``!`` changes ``mode`` to."""
+    return "python" if mode == "text" else "text"
+
+
+def _line_kind(line: str, continues: str | None = None, mode: str | None = None) -> str:
+    """Whose line ``line`` is: ``"agent"`` (a prompt), ``"command"`` (``/`` or ``?``) or
+    ``"python"``. ``continues`` is what an earlier line left open, which settles it
+    (:attr:`JazConsole.continues`). ``mode`` is the mode of an interactive session
+    (:attr:`JazConsole.mode`), and ``None`` for a script's line."""
+    # Read as `JazConsole.push` and `_parse_sigil` read a line, with one difference, since
+    # this colours a line while it is being typed: `name <-` is a prompt before its first
+    # word is there. `test_a_line_is_coloured_as_it_is_classified` holds them together for a
+    # script's line, and `test_a_sessions_line_is_coloured_as_push_reads_it` for a session's.
+    if continues is not None:
+        return continues
+    stripped = line.lstrip()
+    if mode is not None and stripped.startswith("!"):
+        # One `!` switches once: a second is the first character of what is read next.
+        line, mode = stripped[1:].lstrip(), _other_mode(mode)
+        stripped = line
+    several = mode == "text" and "\n" in line
+    if stripped.startswith("?") and not several:
+        return "command"
+    if (
+        stripped.startswith("/")
+        and not several
+        and not (mode == "text" and _is_path_like_command(line))
+    ):
+        return "command"
+    if _CAPTURE_START.match(line):
+        return "agent"
+    if mode is None:
+        return "agent" if stripped.startswith("%") else "python"
+    return "agent" if mode == "text" else "python"
+
+
+def _prompt_spans(text: str) -> _Spans:
+    """A prompt's text: the agent's, apart from each ``{interpolation}``, which is Python.
+    An interpolation that is not closed runs to the end, as it does while it is typed."""
+    spans: _Spans = []
+    start = at = 0
+    while at < len(text):
+        if text[at] != "{":
+            at += 1
+        elif text.startswith("{{", at):
+            at += 2
+        else:
+            # To the matching `}`, counted as `_tstring_brace_error` counts it.
+            depth, end = 1, at + 1
+            while end < len(text) and depth:
+                depth += {"{": 1, "}": -1}.get(text[end], 0)
+                end += 1
+            spans += [("agent", text[start:at]), ("python", text[at:end])]
+            start = at = end
+    spans.append(("agent", text[start:]))
+    return [span for span in spans if span[1]]
+
+
+def _line_spans(
+    line: str, continues: str | None = None, mode: str | None = None
+) -> _Spans:
+    """``line`` as the kinds of text it holds: a prompt's text is the agent's and its
+    ``{interpolations}`` Python, the target and type before ``<-`` are Python, and a command's
+    name (or the ``?`` before an expression) is a command. ``mode`` is as
+    :func:`_line_kind` takes it; the ``!`` that changes it is a mark."""
+    # Executive call (user, 2026-11-23): typing `%` shows that the line is the agent's ("consider
+    # changing the color"), "text in {} should remain in the python color", and "any text after
+    # <- should be of the 'agent' color". That `<-` itself is the agent's, as `%` is, and
+    # that a command's argument has no colour, are implementation choices, not decided by the
+    # user.
+    stripped = line.lstrip()
+    lead = line[: len(line) - len(stripped)]
+    spans: _Spans
+    if continues is None and mode is not None and stripped.startswith("!"):
+        # What follows is read in the other mode, in which a second `!` switches nothing:
+        # it is the first character of a line of Python, or of a prompt.
+        rest, other = stripped[1:], _other_mode(mode)
+        if not rest.lstrip().startswith("!"):
+            spans = _line_spans(rest, None, other)
+        elif other == "python":
+            spans = [("python", rest)]
+        else:
+            spans = _prompt_spans(rest)
+        return [span for span in [(None, lead), ("mark", "!"), *spans] if span[1]]
+    kind = _line_kind(line, continues, mode)
+    if kind == "python":
+        spans = [("python", line)]
+    elif kind == "command" and stripped.startswith("?"):
+        spans = [(None, lead), ("command", "?"), ("python", stripped[1:])]
+    elif kind == "command":
+        name = stripped.split(maxsplit=1)[0]
+        spans = [(None, lead), ("command", name), (None, stripped[len(name) :])]
+    elif continues is None and (found := _CAPTURE_START.match(line)):
+        arrow = found.end() - len("<-")
+        spans = [("python", line[:arrow]), *_prompt_spans(line[arrow:])]
+    else:
+        spans = _prompt_spans(line)
+    return [span for span in spans if span[1]]
+
+
+def _painted(spans: _Spans, *, bold: bool = False) -> str:
+    """``spans`` as terminal text in the theme's colours."""
+    return "".join(
+        theme.paint(kind, text, bold=bold)
+        if kind
+        else f"{_SGR_BOLD}{text}{_SGR_RESET}"
+        if bold
+        else text
+        for kind, text in spans
+    )
+
+
+def _empty_body_hint(kind: str) -> str:
+    """A short, friendly message for a lone ``?`` / ``/`` / ``%`` (empty body).
+
+    A bare sigil with no body is almost always a fat-finger, and running it verbatim is
+    user-hostile: ``?`` alone is a ``SyntaxError`` on an empty expression, and ``%`` alone on
+    the one-shot path would send an empty prompt to the agent. Callers
     detect the empty body and print this hint as a no-op instead. Kept out of ``_parse_sigil``
     on purpose: classification stays a pure predicate, and the empty-body policy differs per
-    caller (in interactive :meth:`JazConsole.push` a lone ``>`` is *not* empty — it opens a
-    multi-line prompt block, an intended feature — so only ``push``'s inspect branch and the
-    one-shot path treat an empty body as an error).
+    caller (in a script's :meth:`JazConsole.push` a lone ``%`` is *not* empty — it opens a
+    multi-line prompt block, an intended feature — so only ``push``'s inspect, command and
+    capture branches and the one-shot path treat an empty body as an error).
     """
     if kind == "inspect":
         return "?: nothing to inspect — use `?<expr>`, e.g. `?doc`"
-    if kind == "settings":
-        return (
-            "%: say what you need from jaz — e.g. `% allow the agent to import numpy` "
-            "or `% why did my invoke time out?`"
-        )
-    return ">: empty prompt — put your request after `>`, e.g. `> summarize {doc}`"
+    if kind == "command":
+        return f"/: name a command — {_COMMAND_LIST}"
+    if kind == "capture":
+        return "<-: nothing to ask — put the prompt after `<-`, e.g. `n: int <- how long is {doc}?`"
+    return "%: empty prompt — put your request after `%`, e.g. `% summarize {doc}`"
+
+
+#: What :meth:`JazConsole._guarded` returns for a step that failed (and was reported).
+_FAILED = object()
+
+#: What ends the session when it is the whole of a line in text mode, as it would in Python.
+_EXIT_WORDS = frozenset({"exit", "quit", "exit()", "quit()"})
+
+#: The prompt of each mode of an interactive session (:attr:`JazConsole.mode`).
+_MODE_PROMPTS = {"text": "> ", "python": ">>> "}
+
+#: Said under the ``SyntaxError`` of a line that reads as a question, in the Python mode.
+_PYTHON_MODE_HINT = (
+    "That line ran as Python, which is the mode this session is in. To ask the agent, "
+    "start the line with ! (it switches back to text mode)."
+)
+
+# A word of a sentence: letters, with what a sentence puts after one.
+_PROSE_WORD = re.compile(r"[^\W\d_]{2,}[?.!,;:]*")
+
+# What opens a compound statement, when the line also ends as its header does, and the
+# body that makes each a whole statement. A sentence can open and end the same way (`for
+# example:`, `if you can:`), so the header counts only if it parses with its body. One
+# that parses still counts (`if possible:`, `with care:`).
+_COMPOUND_HEADER = re.compile(
+    r"\s*(?:async\s+)?(?P<keyword>def|class|for|while|with|if|try|match)\b.*:\s*(?:#.*)?"
+)
+_COMPOUND_BODY = {
+    "try": "\n    pass\nfinally:\n    pass",
+    "match": "\n    case _:\n        pass",
+}
+
+#: The longest line the console reads to say whether it is Python.
+_PYTHON_HINT_MAX = 500
+
+# The statements that are not also a way to start a sentence: `continue`, `pass`, `break`,
+# `global warming`, `return policy`, `raise taxes` and `note: todo` all parse.
+_PYTHON_STATEMENTS = (
+    ast.Assign,
+    ast.AugAssign,
+    ast.Import,
+    ast.ImportFrom,
+    ast.FunctionDef,
+    ast.AsyncFunctionDef,
+    ast.ClassDef,
+    ast.For,
+    ast.AsyncFor,
+    ast.While,
+    ast.If,
+    ast.With,
+    ast.AsyncWith,
+    ast.Try,
+)
+
+
+def _reads_as_prose(line: str) -> bool:
+    """Whether ``line`` reads as words for the agent and not as an attempt at Python: the
+    test for saying, under its ``SyntaxError``, which mode the session is in. Two words of
+    letters make it one (``what is 2 + 2?``, ``what does jaz.invoke return?``), unless the
+    line is Python as it stands."""
+    words = [word for word in line.split() if _PROSE_WORD.fullmatch(word)]
+    return len(words) >= 2 and not _reads_as_python(line)
+
+
+def _one_statement(source: str) -> ast.stmt | None:
+    """``source`` parsed, when it is one statement; else ``None``."""
+    try:
+        # Parsing warns as compiling does (of `"\d"` in a string that is not raw, say), and
+        # this is asked of a line as it is typed, so each warning would be written into the
+        # session once per key. The filters are the process's and not this thread's
+        # ("This is not safe if used within a concurrent program", unless
+        # `sys.flags.context_aware_warnings` is set, which outside a free-threaded build it
+        # is not:
+        # https://docs.python.org/3.14/library/warnings.html#concurrent-safety-of-context-managers),
+        # which is why the full-screen view asks only while the session's thread waits for a
+        # line.
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            (statement,) = ast.parse(source).body
+    except (SyntaxError, ValueError, RecursionError, MemoryError):
+        return None
+    return statement
+
+
+# Kept for the last few lines asked of, since the full-screen view asks on every draw.
+@functools.lru_cache(maxsize=8)
+def _reads_as_python(line: str) -> bool:
+    """Whether ``line`` is Python that is unlikely to be meant as words: an assignment, an
+    import, a compound statement, a call, an attribute or an item. A name or a literal alone
+    (``yes``, ``42``) is not, since it is as likely a reply to the agent, and nor is a
+    statement that is also how a sentence starts (``continue``, ``global warming``). Only one
+    line of at most ``_PYTHON_HINT_MAX`` characters is read."""
+    line = line.strip()
+    if "\n" in line or len(line) > _PYTHON_HINT_MAX:
+        return False
+    header = _COMPOUND_HEADER.fullmatch(line)
+    if header and _one_statement(
+        line + _COMPOUND_BODY.get(header["keyword"], "\n    pass")
+    ):
+        return True
+    # Read as written where it is not a header after all: a whole statement whose comment
+    # ends in a colon (`if x: pass  # note:`) matches as one.
+    statement = _one_statement(line)
+    if statement is None:
+        return False
+    if isinstance(statement, ast.AnnAssign):
+        return statement.value is not None
+    if isinstance(statement, ast.Expr):
+        return isinstance(statement.value, (ast.Call, ast.Attribute, ast.Subscript))
+    return isinstance(statement, _PYTHON_STATEMENTS)
+
+
+def _show_answer(value: object) -> None:
+    """Echo a prompt turn's result and bind it to ``_``.
+
+    A ``str`` is printed as text, with its line breaks. Anything else, a ``str`` subclass
+    included, is shown as a bare expression would be: its ``repr``, and nothing for ``None``.
+
+    On a styled terminal a text answer is shown under a mark with its Markdown rendered
+    (:func:`_answer_block`). ``_`` holds the answer as the agent returned it, so
+    ``print(_)`` shows it unrendered.
+    """
+    # Executive call (user, 2026-11-20): a text answer prints as text, chosen over the
+    # `repr` a bare expression gets, which put a prose answer in quotes with `\n` for its line
+    # breaks. Implementation choices, not decided by the user: control characters (C0 and C1,
+    # line feed and tab aside) are shown as escapes, which `repr` used to do for them, so an
+    # answer cannot carry a terminal escape sequence to the screen; and a character the
+    # terminal's encoding lacks is shown as an escape too, as `sys.displayhook` does.
+    if type(value) is not str:
+        sys.displayhook(value)
+        if value is not None:
+            _ANSWERS.append(repr(value))
+        return
+    text = _answer_text(value)
+    if _styled(sys.stdout):
+        text = _answer_block(text)
+    try:
+        print(text)
+    except UnicodeEncodeError:
+        encoding = getattr(sys.stdout, "encoding", None) or "ascii"
+        print(text.encode(encoding, "backslashreplace").decode(encoding))
+    builtins.__dict__["_"] = value
+    _ANSWERS.append(value)
+
+
+def _answer_text(value: str) -> str:
+    """A text answer as it may be shown: its control characters as escapes."""
+    return _CONTROL_CHARACTER.sub(
+        lambda found: found.group().encode("unicode_escape").decode("ascii"),
+        value.replace("\r\n", "\n"),
+    )
+
+
+#: C0 and C1 control characters, except line feed and tab.
+_CONTROL_CHARACTER = re.compile(r"[\x00-\x08\x0b-\x1f\x7f-\x9f]")
+
+#: The answers shown last, newest last, as ``/copy`` copies them: a text answer as the agent
+#: returned it, any other by its ``repr``.
+_ANSWERS: deque[str] = deque(maxlen=50)
+
+
+def _styled(stream: TextIO) -> bool:
+    """Whether text written to ``stream`` may be styled: it is a terminal other than a dumb
+    one, and ``NO_COLOR`` is unset or empty."""
+    return (
+        _is_terminal(stream) and not os.environ.get("NO_COLOR") and not _dumb_terminal()
+    )
+
+
+def _dumb_terminal() -> bool:
+    """Whether the terminal says, by ``TERM=dumb``, that it has neither cursor movement nor
+    styles."""
+    # Observed: `infocmp dumb` (ncurses 6, macOS) lists `am, cols#80, bel, cr, cud1, ind` and
+    # nothing else: no `cup` to place the cursor, no `bold`, no colours.
+    # TODO(#1904): the step display does not ask this, and still clears lines and moves up
+    # to contract a turn on such a terminal.
+    return os.environ.get("TERM") == "dumb"
+
+
+def _answer_block(text: str, columns: int | None = None) -> str:
+    """An agent's text answer as the console shows it on a terminal: under a mark, its
+    Markdown rendered (:mod:`jaz._console_markdown`), its other lines indented to the mark's
+    text and wrapped to ``columns`` (the terminal's, by default), and a blank line after
+    it."""
+    if columns is None:
+        columns = shutil.get_terminal_size().columns
+    room = columns - len(_ANSWER_HANG) - 1
+    # An answer may render to no lines at all (one that is only an empty code fence).
+    lines = _render_markdown(text.rstrip("\n"), max(room, _ANSWER_MIN_WIDTH)) or [""]
+    shown = [f"{_ANSWER_HANG if line else ''}{line}" for line in lines]
+    shown[0] = f"{theme.paint('agent', _ANSWER_MARK.rstrip())} {lines[0]}"
+    return "\n".join(shown) + "\n"
+
+
+def _prompt_kind(kind: str) -> str:
+    """The kind of text the prompt before a line of ``kind`` is: the agent's before a line
+    for the agent, Python's before a line of Python, and beside the point before a
+    command."""
+    # Executive call (user, 2026-11-25): the prompt of the Python mode is "in teal to match
+    # python mode color (along with footer)". That the agent's prompt is the agent's colour
+    # was already so; a command's stays the grey of the website's replay of the console
+    # (https://github.com/jaz-lang/jaz-website/blob/433b3c011ca5f9d0fb9a50f700e886304322bc02/src/components/ConsoleDemo.astro#L310-L317).
+    return kind if kind in ("agent", "python") else "muted"
+
+
+def _report(message: object) -> None:
+    """Print an error the console reports itself (not a traceback) to stderr: in red on a
+    styled terminal."""
+    text = str(message)
+    if _styled(sys.stderr):
+        text = theme.paint("error", text)
+    print(text, file=sys.stderr)
+
+
+def _confirm(message: str) -> None:
+    """Print that something the user asked the console for was done, after a ``✓``: a
+    coloured one on a styled terminal."""
+    print(f"{_mark(True) if _styled(sys.stdout) else '✓'} {message}")
+
+
+def _typed_ahead() -> bool:
+    """Whether a line is waiting on the terminal that was entered before it was asked for,
+    as the lines of a pasted block after its first are."""
+    if not sys.stdin.isatty():
+        return False
+    try:
+        import select
+
+        return bool(select.select([sys.stdin], [], [], _PASTE_WAIT)[0])
+    except (ImportError, OSError, ValueError):
+        # No `select` on this descriptor ("File objects on Windows are not acceptable, but
+        # sockets are", https://docs.python.org/3.14/library/select.html#select.select), or
+        # a stdin with no descriptor: a paste is then entered line by line.
+        return False
+
+
+#: How long the plain console waits for the next line of a paste before it takes the line it
+#: has for the whole prompt, in seconds.
+_PASTE_WAIT = 0.02
+
+
+def _readline_marks_prompts() -> bool:
+    """Whether ``input()`` reads with readline, which takes a styled prompt."""
+    return "readline" in sys.modules
 
 
 class JazConsole(code.InteractiveConsole):
-    """A Python console that rewrites the conversational sigils into ``invoke(t"...")``.
+    """A Python console that also runs the conversational sigils.
 
-    Subclasses :class:`code.InteractiveConsole` and overrides :meth:`push` to preprocess
-    each input line. Non-sigil lines are forwarded untouched, so this is a strict superset
-    of the stdlib console. Two pieces of console-only state implement multi-line prompts
-    (intent 5 in the design doc):
+    Subclasses :class:`code.InteractiveConsole` and overrides :meth:`push` to classify each
+    input line. In a script and in a session's Python mode, non-sigil lines are forwarded
+    untouched, so there this is a strict superset of the stdlib console; a sigil line runs
+    directly, with the same error reporting as Python. Two
+    pieces of console-only state implement multi-line prompts:
 
-    - ``_cont``: a ``>``/``<-`` line ending in ``\\`` continues the prompt onto the next
+    - ``_cont``: a ``%``/``<-`` line ending in ``\\`` continues the prompt onto the next
       line;
-    - ``_block``: a bare ``>`` on its own line opens a prompt block terminated by a blank
+    - ``_block``: a bare ``%`` on its own line opens a prompt block terminated by a blank
       line.
 
     Both mirror how the stdlib console already handles continuations, and both buffer the
-    typed text *before* rewriting, so a multi-line prompt becomes one ``invoke(t"...")``.
+    typed text first, so a multi-line prompt becomes one turn.
+
+    ``session`` is what the console's prompt turns share: the agent's thread, in which
+    each turn continues the one before, and what the agent is to be told of the Python
+    that ran in between. A Python statement that runs is noted there with what it printed.
+
+    ``mode`` is the mode of an interactive session: ``"text"``, where a line is a prompt for
+    the agent, or ``"python"``, where it is Python. A ``!`` at the start of a line changes
+    it, and the rest of the line is read in the mode it changed to. It is ``None`` for a
+    script or a one-shot, which have no modes: ``%`` is the prompt's sigil there, and a
+    script's line is Python unless it is a sigil line (a one-shot's is a prompt).
 
     ``errored`` tracks whether any line raised (set via the ``showtraceback`` /
     ``showsyntaxerror`` overrides). It exists so the *script* runner can fail fast like
     ``python file.py``; the interactive loop ignores it and stays shell-forgiving.
     """
 
+    # Executive calls (user, 2026-11-25), after beta testers typed a question at `>>>` and
+    # got a `SyntaxError`: "let's make text mode the default and use `!` to enter python mode
+    # and remove `%`"; the Python mode is sticky ("yes sticky is fine"); and the prompt is `>`
+    # in text mode and `>>>` in Python mode ("go with your suggestion"). This reverses the
+    # principle the console started from, that there is no mode in which bare text is a
+    # prompt.
+    #
+    # Implementation choices, not decided by the user:
+    #
+    # - A script and a one-shot keep the grammar they had, `%` included. A script has no
+    #   mode to be in, most of its lines are Python, and every `.jaz` file written so far
+    #   marks its prompts with `%`.
+    # - `!` changes the mode in both directions, and what follows it on the line is read in
+    #   the new mode, so that the plain console and the full-screen view, which changes the
+    #   mode as `!` is typed on an empty line, read the same line the same way. Claude
+    #   Code's `!` mode is left with "Escape, Backspace, or Ctrl+U on an empty prompt"
+    #   (https://code.claude.com/docs/en/interactive-mode#shell-mode-with-prefix), which
+    #   the full-screen view takes too, all three; the plain console reads whole lines and
+    #   has only `!`.
+    # - `?expr`, `/command` and `name <- prompt` are read in both modes.
+
     def __init__(
-        self, locals: dict[str, Any] | None = None, filename: str = "<stdin>"
+        self,
+        locals: dict[str, Any] | None = None,
+        filename: str = "<stdin>",
+        *,
+        mode: str | None = None,
     ) -> None:
         # filename defaults to "<stdin>", overriding InteractiveConsole's own "<console>", so
         # every error this console prints — genuine SyntaxError, runtime traceback, and the
@@ -2204,13 +2954,21 @@ class JazConsole(code.InteractiveConsole):
         #
         # Known limitation: line numbers stay *statement*-relative (each pushed statement
         # compiles as line 1), so a file traceback names the right file but not the right line
-        # — the line-by-line sugar preprocessor collapses multi-line prompts/blocks into one
-        # synthesized statement, so a file-absolute offset isn't recoverable here. Pre-existing
+        # — the line-by-line preprocessor collapses a multi-line prompt/block into one
+        # compiled expression, so a file-absolute offset isn't recoverable here. Pre-existing
         # (the "<stdin>" path already showed line 1); the filename is the recoverable half.
         super().__init__(locals=locals, filename=filename)
+        self.session = _Session(self.locals)
+        self.mode = mode
+        # The Python statement being run, as it was typed (`runsource`).
+        self._source: str | None = None
+        # The line being run as Python, while it is one a hint may be due for
+        # (`showsyntaxerror`).
+        self._python_line: str | None = None
+        self._chat = _bind_chat(self.session)
         # (target, return_type, accumulated_text) while continuing a `\`-terminated prompt.
         self._cont: tuple[str | None, str | None, str] | None = None
-        # Accumulated lines while inside a bare-`>` prompt block (None = not in a block).
+        # Accumulated lines while inside a bare-`%` prompt block (None = not in a block).
         self._block: list[str] | None = None
         # Set True by showtraceback/showsyntaxerror when a line errors. Read ONLY by the
         # script runner (:func:`_run_script_source`) to fail fast + exit nonzero like
@@ -2220,7 +2978,7 @@ class JazConsole(code.InteractiveConsole):
 
     # ``code.InteractiveInterpreter`` funnels *both* error kinds through these two hooks:
     # syntax errors via ``showsyntaxerror``, runtime exceptions via ``showtraceback`` (a
-    # rewritten `> ...` whose ``invoke`` raises lands here too). Recording the error in one
+    # sigil line's failure is routed through the same two). Recording the error in one
     # place — rather than trying to read a status out of ``push`` (which returns "need more
     # input", not "errored") — is what lets the script runner detect a failed line.
     def showtraceback(self, *args: Any, **kwargs: Any) -> None:
@@ -2230,8 +2988,142 @@ class JazConsole(code.InteractiveConsole):
     def showsyntaxerror(self, *args: Any, **kwargs: Any) -> None:
         self.errored = True
         super().showsyntaxerror(*args, **kwargs)
+        # A question typed in the Python mode: say what the line was taken for.
+        line, self._python_line = self._python_line, None
+        if self.mode == "python" and line is not None and _reads_as_prose(line):
+            self.write(f"{_PYTHON_MODE_HINT}\n")
+
+    def runsource(self, source: str, *args: Any, **kwargs: Any) -> bool:
+        # Kept for `runcode`, which is handed the compiled statement and not its text.
+        self._source = source
+        try:
+            return super().runsource(source, *args, **kwargs)
+        finally:
+            self._source = None
 
     def runcode(self, code: Any) -> None:
+        source = self._source
+        if source is None:
+            self._guarded(exec, code, self.locals)
+            return
+        # The statement and what it wrote are noted for the agent's next turn: its
+        # output, the value it echoed and its traceback, which all go through these two
+        # streams (observed: found by running each in this console on CPython 3.14.7;
+        # pinned by
+        # `test_the_python_the_user_ran_reaches_the_agent_labelled_with_what_it_printed`).
+        # What a child process writes does not, and is not noted. So for the length of the
+        # statement `sys.stdout` and `sys.stderr` are stand-ins that pass everything on to
+        # the session's own.
+        printed = io.StringIO()
+        out, err = sys.stdout, sys.stderr
+        tee_out, tee_err = _Tee(out, printed), _Tee(err, printed)
+        sys.stdout, sys.stderr = cast("TextIO", tee_out), cast("TextIO", tee_err)
+        try:
+            self._guarded(exec, code, self.locals)
+        finally:
+            # Put back only where this still stands: the statement may have set a stream
+            # of its own, which is then the session's.
+            if sys.stdout is tee_out:
+                sys.stdout = out
+            if sys.stderr is tee_err:
+                sys.stderr = err
+            tee_out.stop_copying()
+            tee_err.stop_copying()
+            self.session.note_python(source, printed.getvalue())
+
+    @property
+    def continues(self) -> str | None:
+        """What the next line continues: ``"agent"`` for a prompt left open (a bare ``%``
+        block, or a line that ended in ``\\``), ``"python"`` for a Python statement, and
+        ``None`` when it starts a line of its own."""
+        if self.buffer:
+            return "python"
+        if self._block is not None or self._cont is not None:
+            return "agent"
+        return None
+
+    def prompt_for(self, prompt: str) -> str:
+        """The prompt of the next line, given the one the read loop would show (``sys.ps1``
+        or ``sys.ps2``): the mode's own, where the line starts one in an interactive
+        session."""
+        if self.mode is None or self.continues is not None:
+            return prompt
+        return _MODE_PROMPTS[self.mode]
+
+    def raw_input(self, prompt: str = "") -> str:
+        """Read a line at ``prompt``, or at the mode's prompt in an interactive session. On
+        a styled terminal what is typed is bold, so that the user's lines stand out from
+        what the session prints, and a line for the agent is in the agent's colour, as its
+        prompt is."""
+        fresh = self.continues is None
+        line = self._read_line(self.prompt_for(prompt))
+        # A block pasted where a line is a prompt is one prompt. Its other lines are already
+        # typed, and without this each would be entered as a prompt of its own: a turn, and
+        # an LLM call, per pasted line. A paste read as one line with its line breaks in it
+        # is one prompt already (`_parse_sigil`). Observed on a pty with the `pyte` 0.8.3
+        # terminal emulator on the other end (libedit, CPython 3.14.7 as uv installs it,
+        # macOS 15.6): three pasted lines, the last with no line break, were read as one
+        # prompt of two lines, and the third was left typed at the next prompt.
+        #
+        # Whatever the first line starts with, short of the `!` that makes the rest Python:
+        # several lines in text mode are one prompt (`_parse_sigil`).
+        if fresh and self.mode == "text" and not line.lstrip().startswith("!"):
+            # `sys.ps2` is set by the read loop (`interact`), which is where a session
+            # reads its lines from.
+            more = getattr(sys, "ps2", "... ")
+            while _typed_ahead():
+                line = f"{line}\n{self._read_line(more, 'agent')}"
+        return line
+
+    def _read_line(self, prompt: str, continues: str | None = None) -> str:
+        """Read one line at ``prompt``, styled on a terminal that takes styles."""
+        if not (
+            _styled(sys.stdout) and sys.stdin.isatty() and _readline_marks_prompts()
+        ):
+            return super().raw_input(prompt)
+        # `\001`/`\002` enclose what takes no room on the line, so that readline counts the
+        # prompt's width as the terminal shows it
+        # (https://tiswww.case.edu/php/chet/readline/readline.html#index-rl_005fexpand_005fprompt).
+        # The style of what is typed is left on at the end of the prompt, and put out when
+        # the line is read. Observed on a pty with the `pyte` 0.8.2 terminal emulator on the
+        # other end, macOS: with GNU readline (CPython 3.14.3) and with libedit (CPython
+        # 3.14.7 as uv installs it), what is typed is bold through a wrap, a recalled line
+        # and an edit at its start, and what is printed next is not. libedit writes both of
+        # the prompt's styles before its text, so there the prompt is bold and not coloured.
+        #
+        # What is typed is not coloured part by part, as the full-screen view colours it:
+        # only a line known to be the agent's before it is typed has a colour. Inferred:
+        # Python's `readline` module documents no way to style the line it is editing
+        # (https://docs.python.org/3.14/library/readline.html). Nor is the line written
+        # again in its colours once entered, which was tried: that clears the row it is
+        # on, and the row may hold output the console cannot know of (`print(x, end="")`,
+        # a child process's), which was erased with it.
+        #
+        # In the text mode every line is taken for the agent's before it is typed, a command
+        # and a line that starts with `!` included.
+        kind = (
+            continues
+            or self.continues
+            or {"text": "agent", "python": "python"}.get(self.mode or "")
+        )
+        typed = theme.sgr("agent", bold=True) if kind == "agent" else _SGR_BOLD
+        try:
+            return input(
+                f"\001{theme.sgr(_prompt_kind(kind) if kind else 'muted')}\002"
+                f"{prompt}\001{_SGR_RESET}{typed}\002"
+            )
+        finally:
+            sys.stdout.write(_SGR_RESET)
+            sys.stdout.flush()
+
+    def _guarded(self, action: Any, *args: Any, **kwargs: Any) -> Any:
+        """Return ``action(*args, **kwargs)``, or report its failure and return ``_FAILED``.
+
+        Shared by Python lines (:meth:`runcode`) and each step of a sigil line. ``action`` is
+        called directly, not through a wrapper, because ``showtraceback`` drops the first
+        frame as the console's own: this method's. So a sigil's ``eval`` of the user's own
+        expression is the action itself, and its traceback starts at what they typed.
+        """
         # Reimplements the (tiny) stdlib runcode — exec + SystemExit passthrough +
         # showtraceback — instead of delegating, for two console-UX reasons:
         #
@@ -2247,41 +3139,148 @@ class JazConsole(code.InteractiveConsole):
         #    by its line-clear), then print one line. `errored` is still set so a `.jaz`
         #    script Ctrl-C'd mid-turn fails fast like any other error.
         try:
-            exec(code, self.locals)  # type: ignore[arg-type]  # mirrors stdlib runcode
+            return action(*args, **kwargs)
         except SystemExit:
             raise
         except KeyboardInterrupt:
             _finish_progress_turns()
             self.errored = True
-            print("\nKeyboardInterrupt — turn aborted.", file=sys.stderr)
+            _report("\nKeyboardInterrupt — turn aborted.")
         except BaseException as exc:  # noqa: BLE001 - mirrors the stdlib's bare `except:`
-            self.showtraceback()
-            # The startup probe fails open (see _llm_setup_gap), so a turn failing on a
-            # missing/rejected LLM setup is the expected discovery path — end it with the
-            # recovery pointer, not just the provider's traceback.
-            if (hint := _llm_setup_hint(exc)) is not None:
-                print(hint, file=sys.stderr)
+            # An error that is the user's to act on and fully explained by its message is
+            # printed without a traceback: a slash command that could not do what was asked,
+            # a prompt whose interpolations cannot be bound (see `_PromptInputError`), and a
+            # line (a turn, or Python that calls `jaz.invoke`) that failed on LLM setup. The
+            # startup probe fails open (see _llm_setup_gap), so the last is the expected way
+            # a bad key or model id is discovered, and its traceback is ~100 lines of
+            # provider and retry internals (observed live).
+            #
+            # An exception the agent raised as its answer keeps its traceback: nothing on it
+            # tells it from a failure inside jaz (#1906).
+            if isinstance(exc, (_CommandError, _PromptInputError)):
+                message = str(exc)
+            elif (
+                hint := _llm_setup_hint(exc, prompt_turn=action is self._chat)
+            ) is not None:
+                error = "".join(traceback.format_exception_only(exc)).rstrip("\n")
+                message = f"{error}\n{hint}" if hint else error
+                # Where the interpreter leaves an error it printed a traceback for
+                # (https://docs.python.org/3.14/library/sys.html#sys.last_exc), so this one's
+                # is a `traceback.print_last()` away.
+                sys.last_exc = exc
+            else:
+                self.showtraceback()
+                return _FAILED
+            self.errored = True
+            _report(message)
         finally:
             _finish_progress_turns()
+        return _FAILED
 
-    def _push_prompt(
-        self,
-        text: str,
-        target: str | None,
-        rtype: str | None,
-        *args: Any,
-        **kwargs: Any,
-    ) -> bool:
-        """Lower one prompt to ``invoke(t"...")`` and push it — but if its braces would make
-        the synthesized t-string a ``SyntaxError``, report that as a clean ``SyntaxError``
-        instead of the raw traceback. Centralized so every prompt path (bare-``>``
-        block, ``\\`` continuation, single line, ``flush``) gets the same diagnostic."""
-        # Centralized so every prompt path gets #547's diagnostic rather than the raw traceback.
+    # Executive call (user, 2026-10-30): sigil lines run directly instead of being rewritten
+    # into Python source that calls `__jaz_chat__`/`__jaz_command__`/`jprint`/`ReturnType`,
+    # because the rewrite was the only reason those names had to be bound in the user's
+    # namespace. A sigil line is always a whole top-level statement (`push` forwards a Python
+    # continuation line untouched), so nothing needed the rewrite's composability with
+    # Python. Only the user's own expressions are compiled: the prompt's t-string, a `: T`
+    # annotation and a `?` expression, each evaluated in the namespace.
+
+    def _compile(self, source: str) -> Any:
+        """Compile one expression the user typed, or report its ``SyntaxError`` and return
+        ``None``."""
+        try:
+            return compile(source, self.filename, "eval")
+        except SyntaxError:
+            self.showsyntaxerror(self.filename)
+            return None
+
+    def _run_prompt(self, text: str, target: str | None, rtype: str | None) -> bool:
+        """Run one prompt turn, and then, as a prompt of its own, whatever the user said
+        during it after the agent's last step. Returns ``False`` (no more input needed), as
+        ``push`` does."""
+        self._prompt_turn(text, target, rtype)
+        # Said as a message and not typed as a prompt, so its braces are text.
+        while said := self.session.take_unheard():
+            literal = "\n".join(said).replace("{", "{{").replace("}", "}}")
+            self._prompt_turn(literal, None, None)
+        return False
+
+    def _prompt_turn(self, text: str, target: str | None, rtype: str | None) -> bool:
+        """Run one prompt turn — but if its braces would make the t-string a ``SyntaxError``,
+        report that as a clean ``SyntaxError`` instead of the raw one. Centralized so every
+        prompt path (bare-``%`` block, ``\\`` continuation, single line, ``flush``) gets the
+        same diagnostic."""
+        # Centralized so every prompt path gets #547's diagnostic rather than the raw error.
         fault = _tstring_brace_error(text)
         if fault is not None:
             self._report_brace_syntaxerror(*fault, text)
             return False
-        return super().push(_prompt_source(text, target, rtype), *args, **kwargs)
+        task_code = self._compile(_as_tstring_literal(text))
+        if task_code is None:
+            return False
+        type_code = None if rtype is None else self._compile(rtype)
+        if rtype is not None and type_code is None:
+            return False
+        # No annotation sets no return type at all: `ReturnType(None)` would force a `None`
+        # result, so `% what is 2+2` would print nothing. A `: T` is a leading ReturnType so
+        # `jaz.invoke`'s typed overload infers `T` (#568).
+        hooks: tuple[Any, ...] = ()
+        if type_code is not None:
+            return_type = self._guarded(eval, type_code, self.locals)
+            if return_type is _FAILED:
+                return False
+            hook = self._guarded(ReturnType, return_type)
+            if hook is _FAILED:
+                return False
+            hooks = (hook,)
+        task = self._guarded(eval, task_code, self.locals)
+        if task is _FAILED:
+            return False
+        result = self._guarded(self._chat, *hooks, task=task, _target=target)
+        if result is _FAILED:
+            return False
+        if target is None:
+            self._guarded(self._show_answer, result)
+        else:
+            self.locals[target] = result
+        return False
+
+    def _show_answer(self, value: object) -> None:
+        """Show a prompt turn's result (:func:`_show_answer`)."""
+        _show_answer(value)
+
+    def _run_sigil(
+        self, kind: str, target: str | None, rtype: str | None, text: str
+    ) -> None:
+        """Run one complete, non-empty sigil line (see :func:`_parse_sigil`)."""
+        if kind == "inspect":
+            expr = self._compile(text)
+            if (
+                expr is not None
+                and (value := self._guarded(eval, expr, self.locals)) is not _FAILED
+            ):
+                self._guarded(jprint, value)
+        elif kind == "command":
+            prompt = self._command_prompt(text)
+            if prompt is None:
+                self._guarded(_run_command, text, self.session)
+            else:
+                # The skill's or command's text is the prompt, so its braces are text.
+                self._run_prompt(
+                    prompt.replace("{", "{{").replace("}", "}}"), None, None
+                )
+        else:
+            self._run_prompt(text, target, rtype)
+
+    def _command_prompt(self, text: str) -> str | None:
+        """The prompt the command line ``text`` (the line after its ``/``) runs when it names
+        a skill or command of the user's, or ``None`` when it does not, the console's own
+        commands included."""
+        name, _, arguments = text.partition(" ")
+        lowered = name.lower()
+        if not name or lowered in _COMMANDS or lowered in _SESSION_COMMANDS:
+            return None
+        return self.session.context.invocation(name, arguments)
 
     def _report_brace_syntaxerror(self, message: str, index: int, text: str) -> None:
         """Render a lone/empty brace as a normal REPL ``SyntaxError``, then the recovery
@@ -2318,12 +3317,12 @@ class JazConsole(code.InteractiveConsole):
         if self.buffer:
             return super().push(line, *args, **kwargs)
 
-        # Inside a bare-`>` block: a blank line closes it and runs the assembled prompt.
+        # Inside a bare-`%` block: a blank line closes it and runs the assembled prompt.
         if self._block is not None:
             if line.strip() == "":
                 text = "\n".join(self._block)
                 self._block = None
-                return self._push_prompt(text, None, None, *args, **kwargs)
+                return self._run_prompt(text, None, None)
             self._block.append(line)
             return True
 
@@ -2335,56 +3334,81 @@ class JazConsole(code.InteractiveConsole):
                 return True
             self._cont = None
             full = text + "\n" + line
-            return self._push_prompt(full, target, rtype, *args, **kwargs)
+            return self._run_prompt(full, target, rtype)
+
+        # A `!` at the start of a session's line changes the mode, and the rest of the line
+        # is read in the new one.
+        if self.mode is not None and (rest := line.lstrip()).startswith("!"):
+            self.mode = _other_mode(self.mode)
+            line = rest[1:].lstrip()
+            if not line:
+                return False
+
+        # What ends a Python session, typed where it would be a prompt for the agent.
+        if self.mode == "text" and line.strip() in _EXIT_WORDS:
+            raise SystemExit(0)
+
+        # A capture entered before its prompt is typed asks nothing. In text mode it would
+        # otherwise be a prompt of its own, and a turn.
+        if self.mode is not None and _CAPTURE_START.fullmatch(line.rstrip()):
+            print(_empty_body_hint("capture"), file=sys.stderr)
+            return False
 
         # Classify the line with the shared single-line rules; `push` only adds the
         # continuation/block state on top (the classification itself lives in `_parse_sigil`).
-        parsed = _parse_sigil(line)
+        parsed = _parse_sigil(line, self.mode)
         if parsed is None:
-            return super().push(line, *args, **kwargs)  # plain Python
+            # plain Python
+            self._python_line = line
+            try:
+                return super().push(line, *args, **kwargs)
+            finally:
+                self._python_line = None
 
         kind, target, rtype, text = parsed
 
         # `?expr` — no continuation, no t-string.
         if kind == "inspect":
-            # A lone `?` (empty body) would lower to `jprint()` and raise a `TypeError`
-            # traceback; print a hint and treat it as a no-op. (Unlike `>`, `?` has no
+            # A lone `?` (empty body) would be a SyntaxError on an empty expression; print a
+            # hint and treat it as a no-op. (Unlike `%`, `?` has no
             # multi-line-block form, so an empty inspect is unambiguously a typo.)
             if not text:
                 print(_empty_body_hint(kind), file=sys.stderr)
                 return False
-            return super().push(f"jprint({text})", *args, **kwargs)
+            self._run_sigil(kind, target, rtype, text)
+            return False
 
-        # `% request` — jaz helper. Like `?`, no continuation/block form: the request
-        # is single-line prose passed verbatim (a trailing `\` stays part of the text
-        # rather than opening a continuation), and a lone `%` is unambiguously a typo.
-        if kind == "settings":
+        # `/command` — like `?`, no continuation/block form, and a lone `/` is a typo.
+        if kind == "command":
             if not text:
                 print(_empty_body_hint(kind), file=sys.stderr)
                 return False
-            return super().push(_settings_source(text), *args, **kwargs)
+            self._run_sigil(kind, target, rtype, text)
+            return False
 
-        # Bare `>` alone (no capture target, empty body) opens a multi-line prompt block.
+        # Bare `%` alone (no capture target, empty body) opens a multi-line prompt block. In a
+        # session's text mode it is an empty line, which asks nothing.
         if target is None and text == "":
+            if self.mode is not None:
+                return False
             self._block = []
             return True
 
-        # A trailing `\` starts a continuation (applies to both `>` and `<-` capture forms).
+        # A trailing `\` starts a continuation (applies to both `%` and `<-` capture forms).
         if text.endswith("\\"):
             self._cont = (target, rtype, text[:-1])
             return True
 
-        return self._push_prompt(text, target, rtype, *args, **kwargs)
+        return self._run_prompt(text, target, rtype)
 
     def flush(self) -> bool:
         """Finalize a prompt left buffered at end-of-input; return ``False`` if none.
 
         Called for finite *script* input — a ``.jaz`` file and piped stdin, both via
         :func:`_run_script_source` — *not* the interactive loop (which gets its closing
-        newline from the user) nor ``-c``/one-shot (:func:`_run_oneshot` never builds a
-        :class:`JazConsole`, so it has nothing to flush). A file can end mid
-        ``\\``-continuation or inside an unclosed bare-``>``
-        block with no trailing blank line to close it — interactively the user supplies that
+        newline from the user) nor ``-c``/one-shot (:func:`_run_oneshot` runs one complete line,
+        so it has nothing to flush). A file can end mid ``\\``-continuation or inside an
+        unclosed bare-``%`` block with no trailing blank line to close it — interactively the user supplies that
         closing newline, but a file does not, so without an explicit flush the last prompt
         would be silently dropped (no output, no error).
 
@@ -2396,11 +3420,11 @@ class JazConsole(code.InteractiveConsole):
         if self._block is not None:
             text = "\n".join(self._block)
             self._block = None
-            return self._push_prompt(text, None, None)
+            return self._run_prompt(text, None, None)
         if self._cont is not None:
             target, rtype, text = self._cont
             self._cont = None
-            return self._push_prompt(text, target, rtype)
+            return self._run_prompt(text, target, rtype)
         return False
 
 
@@ -2436,8 +3460,8 @@ _PROVIDER_LIST_URL = "https://docs.litellm.ai/docs/providers"
 def _known_providers(litellm: Any) -> set[str]:
     """The provider tags a credential may be stored under: exactly LiteLLM's provider set.
 
-    Shared by :func:`set_credential` (reject a typo before prompting) and :func:`setup_llm`
-    (validate the wizard's provider prompt), so the two can never accept different sets.
+    Read by :func:`_check_provider`, which rejects a typo'd tag before ``/login`` prompts
+    for a key.
     """
     # No `getattr` defaults on either lookup. A default here would not be defensive, it would be
     # a silent re-run of the bug this guard was just fixed for: if LiteLLM renames `provider_list`
@@ -2460,161 +3484,77 @@ def _known_providers(litellm: Any) -> set[str]:
     )
 
 
-def set_credential(provider: str, api_key: str | None = None) -> None:
-    """Store an API key for ``provider`` so later jaz sessions can use it.
-
-    Writes ``~/.jaz/credentials.json`` (mode ``0o600``); see :mod:`jaz.credentials`. The
-    key takes effect from the next agent run — no restart needed.
-
-    Called with one argument it prompts for the key without echoing it::
-
-        >>> set_credential("openai")
-        API key for openai: <not shown>
-        Stored openai api_key in /home/you/.jaz/credentials.json
-
-    Passing ``api_key`` directly is supported for scripts, but avoid it at an interactive
-    prompt: the line is saved to the console's history file in plain text.
-    """
-    # Prompting is the DEFAULT (rather than requiring the key as an argument) specifically
-    # because of that history file. The console persists every typed line to
-    # ~/.jaz/history via readline's atexit hook, so `set_credential("openai", "sk-...")`
-    # writes the secret to a plaintext file the user will never think to clean — the exact
-    # accident this feature exists to prevent. `getpass` keeps the key off the screen AND
-    # out of the history, since it reads from the tty rather than through readline.
-    #
-    # A non-tty stdin is rejected instead of falling through to getpass's stdin fallback:
-    # in a piped script (`cat setup.jaz | jaz`) getpass would silently swallow the NEXT
-    # LINE OF THE SCRIPT as the key and store it. Failing loudly is the only safe reading.
-    #
-    # Reaching for the underscore-private `_set_credential` is deliberate, not a layering slip:
-    # the store's published surface is read-only, and this console binding is the ONE sanctioned
-    # writer (see the rule beside `"credentials"` in `jaz/__init__.py:__all__` — library code
-    # reads ambient credentials, only the CLI writes them). That privacy is convention, not
-    # enforcement: no warning fires on `jaz.credentials._set_credential`, because `credentials`
-    # is public and PEP 562 `__getattr__` cannot intercept a name the module actually defines.
-    # The underscore carries the same weight here as everywhere else in the package.
-    from jaz.credentials import _set_credential as _store_credential
-
-    # Reject an unknown provider tag BEFORE prompting/storing. Without this a typo
-    # (`set_credential("opeani")`) prompts, stores, and prints "Stored opeani api_key in …"
-    # — reporting success — and the user then hits "OpenAI API key not found" on every run
-    # afterwards with nothing connecting the two. For a one-per-machine setup step a
-    # silent-success-that-does-nothing is the worst failure mode, so it fails here instead.
-    # Checked before the prompt so a typo never costs a getpass round-trip whose result is
-    # thrown away.
-    #
-    # EXECUTIVE CALL (user, 2026-08-15) — the valid set is EXACTLY the upstream API providers,
-    # taken from LiteLLM, and deliberately NOT unioned with `_CONSOLE_LLM_BACKENDS`. A credential
-    # is keyed by the vendor a request is authenticated against, which is never a JAZ backend tag:
-    # `resolve_credential` is only ever called with a provider — the one LiteLLM routed to
-    # (`LiteLLM._stored_api_key`) or the one the console looks up (`_stored_key`).
-    # `litellm`/`copilot`/`sglang` are backend tags, so accepting them let
-    # `set_credential("litellm", …)` report success and then do nothing forever — the exact
-    # silent-success-that-does-nothing this guard exists to prevent, and a very plausible thing
-    # for a default-backend user to type.
-    #
-    # The cost, accepted knowingly: a custom backend that resolves a credential
-    # under its OWN tag can no longer have that key stored from the console. It is still readable
-    # (`resolve_credential` is public) — the file just has to be edited by hand. Weighed against
-    # every user of the default backend being able to store an inert key, that is the better trade.
-    #
-    # Importing litellm costs ~2 s; acceptable for a once-per-machine setup call, and it is why
-    # this import is inside the function rather than at module scope.
-    from jaz.llm._litellm import _litellm
-
-    litellm = _litellm()
-    known = _known_providers(litellm)
-    if provider not in known:
-        # A near-miss is the whole point of the message: an alphabetical slice of ~150 providers
-        # can never contain `"openai"` for a `"opeani"` typo, so listing one is useless for the
-        # case this message exists for.
-        #
-        # Matched on the case-folded tag because `get_close_matches` is case-sensitive and every
-        # known tag is lowercase, so `"OpenAI"` would otherwise score no match at all — the one
-        # near-miss most likely to come from a human typing a vendor's brand capitalisation.
-        # Suggested rather than silently accepted: the tag is the storage key, so normalising it
-        # behind the user's back would store under a name they did not choose.
-        suggestions = difflib.get_close_matches(provider.lower(), sorted(known), n=3)
-        hint = (
-            f" Did you mean {' or '.join(repr(s) for s in suggestions)}?"
-            if suggestions
-            else f" See {_PROVIDER_LIST_URL} for the {len(known)} known providers."
-        )
-        raise ValueError(f"Unknown provider {provider!r}.{hint}")
-
-    if api_key is None:
-        if not sys.stdin.isatty():
-            raise ValueError(
-                "Cannot prompt for a key with stdin redirected. Pass it explicitly: "
-                f"set_credential({provider!r}, api_key=...)"
-            )
-        api_key = getpass.getpass(f"API key for {provider}: ")
-
-    location = _store_credential(provider, api_key)
-    # Confirm with the location, never the value — echoing a key someone just took care not
-    # to display would defeat the prompt, and the console's output is what gets screen-shared.
-    # `location` is a printable string rather than a Path so an OS-keyring backend (#1076)
-    # can name a keychain here without changing this call site.
-    print(f"Stored {provider} api_key in {location}")
-
-
 # ---------------------------------------------------------------------------
-# LLM setup: readiness probe, live validation, the first-run wizard, switch_model
+# LLM setup: readiness probe, menus, the first-run setup
 # ---------------------------------------------------------------------------
-# The console's whole surface — `>`, `<-`, `%` — is LLM calls, and jaz ships with NO model
-# and NO key configured (config.py's "no silent default"). So a fresh user's first turn used
-# to be a raw AuthenticationError/ValueError traceback, and the `%` helper — the intended way
-# to get help — is itself an LLM agent, dead in exactly that state. Everything in this
-# section is therefore DETERMINISTIC code, not an agent: it must work precisely when no
-# agent can run. The `%` helper builds on top of it once an LLM works (see
-# `_SETTINGS_ADDENDUM`), and falls back to it when its own invoke can't authenticate
-# (see `jaz_settings`).
+# The console's whole surface — `%`, `<-` — is LLM calls, and jaz ships with NO model and NO
+# key configured (config.py's "no silent default"). So a fresh user's first turn used to be a
+# raw AuthenticationError/ValueError traceback. Everything in this section is therefore
+# DETERMINISTIC code, not an agent: it must work precisely when no agent can run.
 
-# The wizard's menus: the most common providers, and per provider the current flagship
-# models, best-first (the user asked for multiple choice over free text — a fresh user
-# should not need to know LiteLLM's exact route spellings). Every menu also offers
-# "other" plus direct typing, so nothing is *only* reachable via the curated lists, and
-# every choice is live-validated before being kept — a stale entry here costs one failed
-# ping and a re-prompt, never a broken session. LiteLLM ids are provider-prefixed routes;
-# Copilot is a separate backend with bare model ids.
+# The /login and /model menus: the most common providers, and per provider the current
+# flagship models, best-first (the user asked for multiple choice over free text — a fresh
+# user should not need to know LiteLLM's exact route spellings). Every menu also offers
+# "other" plus direct typing, so nothing is *only* reachable via the curated lists. LiteLLM
+# ids are provider-prefixed routes; Copilot is a separate backend with bare model ids.
 #
 # KNOWN LIMITATION — the LiteLLM model list is static and drifts as providers ship new models
 # (deferred by user decision, 2026-08-19). It is a menu, not a gate: a model newer than
 # this list is reachable via "other"/direct typing with no jaz change, and a retired
-# entry fails loudly at the validation ping. #1245 tracks the fix — build the menu from
-# the provider's live GET /models once the wizard holds a key, curated list as fallback.
+# entry fails on the first turn that uses it. #1245 tracks the fix — build the menu from
+# the provider's live GET /models once a key is stored, curated list as fallback.
 #: The provider-menu entry that selects the Copilot *backend* rather than a LiteLLM route.
 #: Two words, so it can never collide with a LiteLLM provider tag typed at the "other" prompt.
 _COPILOT_CHOICE = "github copilot"
 _PROVIDER_MENU: tuple[str, ...] = ("openai", "anthropic", "gemini", _COPILOT_CHOICE)
 _MODEL_MENU: dict[str, tuple[str, ...]] = {
-    # gpt-5-mini first: it is this repo's own default choice (cheap, capable) — see the
-    # eval-config convention in CLAUDE.md — and the default the Enter key should land on.
-    "openai": ("openai/gpt-5-mini", "openai/gpt-5", "openai/gpt-5-nano"),
-    "anthropic": (
-        "anthropic/claude-opus-5",
-        "anthropic/claude-sonnet-5",
-        "anthropic/claude-haiku-4-5",
+    # Updated at the user's request, 2026-11-20, to each provider's current models. The ids
+    # and what each is for are as the providers' own model pages gave them that day (none
+    # of the pages is versioned):
+    # - https://developers.openai.com/api/docs/models: `gpt-6.2-sol` is "our go-to model for
+    #   everyday work", `gpt-6.2-astra` "our most capable model", `gpt-6-luna` "our most
+    #   efficient model".
+    # - https://platform.claude.com/docs/en/about-claude/models/overview: "start with Claude
+    #   Opus 5.5 for most workloads"; Fable 5.2 is "for demanding reasoning and long-horizon
+    #   agentic work".
+    # - https://aistudio.google.com/docs/models: "For any new projects, use our latest models:
+    #   Gemini 4 Hydrogen or 3.5 Flash-Lite"; `gemini-4-carbon` is "our strongest reasoning
+    #   model", and the 2.5 models this menu had are rerouted from 2026-12-01.
+    # Implementation choice, not decided by the user: the model its provider says to start
+    # with comes first, since the head of the list is what Enter picks on a first run; then
+    # the most capable, then the cheaper ones. It was `gpt-5-mini` first for OpenAI, as the
+    # repo's cheap default for eval configs (CLAUDE.md), which is left as it is.
+    "openai": (
+        "openai/gpt-6.2-sol",
+        "openai/gpt-6.2-astra",
+        "openai/gpt-6.1-terra",
+        "openai/gpt-6-luna",
     ),
-    "gemini": ("gemini/gemini-2.5-pro", "gemini/gemini-2.5-flash"),
+    "anthropic": (
+        "anthropic/claude-opus-5-5",
+        "anthropic/claude-fable-5-2",
+        "anthropic/claude-sonnet-5-5",
+        "anthropic/claude-haiku-5-5",
+    ),
+    "gemini": (
+        "gemini/gemini-4-hydrogen",
+        "gemini/gemini-4-carbon",
+        "gemini/gemini-3.8-flash",
+        "gemini/gemini-3.5-flash-lite",
+    ),
 }
 
-# Copilot is on the wizard's menu because it is the one backend a user can already be
+# Copilot is on the /login menu because it is the one backend a user can already be
 # authenticated for without holding any API key: the SDK reuses a signed-in `gh`/`copilot`
-# CLI and bills GitHub AI credits. Without an entry here that user hit a hard wall — the
-# first-run wizard prompts for a key they do not have, and every escape (`%` helper,
-# `switch_model`) is itself an LLM call that cannot run until a model works, so the only way
-# through was to know `jaz.configure(llm=GitHubCopilotLLM(...))` or to hand-write
-# ~/.jaz/settings.json. It is deliberately NOT a fourth `_PROVIDER_MENU` API-key provider:
-# the flow it needs is different in every step (no key prompt, bare model ids rather than
-# LiteLLM routes, a ping that may send no sampling params), which is why it branches to
-# `_setup_copilot` instead of threading conditionals through the key/model loop.
+# CLI and bills GitHub AI credits. Without an entry a user with no API key would meet a key
+# prompt for a key they do not have. It is deliberately NOT an API-key provider: there is no
+# key to store and its model ids are bare rather than LiteLLM routes, which is why /login
+# only checks the sign-in for it and /model lists its ids as `copilot:<id>`.
 
 #: Copilot ids jaz leads the model menu with when the account has them — cheap-and-capable
 #: first, mirroring `_MODEL_MENU` — and the fallback menu for listing failures other than
-#: missing authentication or SDK. Listing and ping use separate runtimes with the same CLI
-#: credentials, so a failed listing does not establish whether a completion will work.
-#: Kept to two ids so it stays a lead-in, not a second curated menu to maintain.
+#: missing authentication or SDK. Kept to two ids so it stays a lead-in, not a second curated
+#: menu to maintain.
 _COPILOT_PREFERRED_MODELS: tuple[str, ...] = ("gpt-5-mini", "claude-sonnet-5")
 
 #: How many live ids the Copilot model menu shows before "other" (the account list runs to
@@ -2625,7 +3565,7 @@ _COPILOT_MENU_LIMIT = 8
 def _stored_key(provider: str) -> str | None:
     """`resolve_credential`, but a malformed store reads as "no key" instead of raising.
 
-    Probe-only softening: the probes/wizard run at startup, where a ValueError would be a
+    Probe-only softening: the probes and menus run at startup, where a ValueError would be a
     traceback before the banner. The malformed file still fails loudly — with its full
     path-naming message — on the first real completion (see LiteLLM._stored_api_key).
     """
@@ -2636,18 +3576,18 @@ def _stored_key(provider: str) -> str | None:
 
 
 def _llm_setup_gap() -> bool:
-    """``True`` when the session has no LLM configured at all — the one gap worth a wizard.
+    """``True`` when the session has no LLM configured at all — the one gap worth a setup.
 
     Presence only, never a request: a configured backend is assumed ready, and the first real
     turn is the validation. If that turn fails on setup (a missing or revoked key, a wrong
-    model id), the console appends the pointer at :func:`setup_llm` to the provider's own
-    error (see :func:`_llm_setup_hint`).
+    model id), the console appends a pointer at ``/login`` or ``/model`` to the provider's
+    own error (see :func:`_llm_setup_hint`).
     """
     # EXECUTIVE CALL (user, 2026-08-19, then 2026-09-17): import-free and fail-open. The
     # first version fell back to litellm's ~2 s import for the cases it could not classify;
     # the second parsed a provider off the model id and looked for that provider's key, which
     # was litellm-specific knowledge and duplicated what the first turn's error already says
-    # better. "Is there an LLM at all" is the only question a wizard should pre-empt: a fresh
+    # better. "Is there an LLM at all" is the only question a setup should pre-empt: a fresh
     # install has none, and everything else is a validity question that only a live call
     # answers.
     # Asked of the authored settings, not of `jaz.get_config()`: this runs before anything is
@@ -2656,117 +3596,22 @@ def _llm_setup_gap() -> bool:
     return "llm" not in _authored_settings()
 
 
-def _ping_llm(spec: Mapping[str, Any], api_key: str | None = None) -> Exception | None:
-    """One live completion on a backend built from ``spec``; ``None`` on success, else the error.
-
-    The only check that proves "this key and this model actually work together" — which is
-    what :func:`switch_model` and :func:`setup_llm` promise before they change anything.
-    ``spec`` is the authored block the console would persist (``backend`` tag and ``model``);
-    ``api_key`` carries a candidate key the wizard has not stored yet, and rides the spec as a
-    constructor argument. Without it the call resolves credentials exactly as a real turn would.
-    """
-    # EXECUTIVE CALL (user, 2026-08-19): live validation, chosen over offline checks
-    # (litellm.check_valid_key, key-shape heuristics). A fraction of a cent and one
-    # round-trip buys the one guarantee that matters: the user is never switched onto a
-    # model that then fails their next real turn.
-    #
-    # No per-backend branch (user, 2026-09-17): the probe is a backend built through the same
-    # `build_config` the console builds every backend with, and the call is the contract's
-    # `complete`. The old 16-token cap was the one thing that needed to know which backend
-    # accepted it; it was a cost control on a call that is already minimal, not a correctness
-    # need, so it went with the branch. `complete`, not `_complete_with_retry`: validation
-    # wants the verdict in one round-trip — a bad key would otherwise sit through the retry
-    # backoff only to fail with the same non-retryable error.
-    probe_spec = {**spec, **({"api_key": api_key} if api_key is not None else {})}
-    try:
-        backend = build_config({"llm": probe_spec}, resolvers=_CONSOLE_RESOLVERS)["llm"]
-        backend.complete([{"role": "user", "content": "hi"}])
-    except KeyboardInterrupt:
-        raise
-    except Exception as exc:
-        # The traceback's frames hold the probe (`backend` here, `self` in `complete`) for as
-        # long as the error is held — through `switch_model`'s `ValueError` chain and the
-        # console's `sys.last_exc` — and with it a Copilot CLI subprocess. The probe is
-        # disposable and its release is the finalizer's job, so drop the frames' locals; the
-        # message is what the caller reports.
-        traceback.clear_frames(exc.__traceback__)
-        return exc
-    return None
-
-
-def _describe_ping_failure(
-    model: str, error: Exception, backend: str = _DEFAULT_CONSOLE_LLM_TAG
-) -> str:
-    """One actionable sentence for a failed validation ping, split by what actually failed.
-
-    ``backend`` is the tag of the component that was pinged; it decides what the *fix* is,
-    since neither the credential nor the model id means the same thing across backends.
-    """
-    provider = model.split("/", 1)[0] if "/" in model else None
-    if isinstance(error, AuthenticationError):
-        if backend != _DEFAULT_CONSOLE_LLM_TAG:
-            # A non-litellm backend's credentials need not be an API key at all (GitHubCopilotLLM
-            # authenticates as a signed-in gh/copilot CLI), and it raises with its own
-            # sign-in instructions — so the message is passed through rather than
-            # overwritten with set_credential advice that cannot help.
-            return f"{model}: {error}"
-        fix = f"set_credential({provider!r})" if provider else "set_credential(...)"
-        return (
-            f"{model}: the provider rejected the API key ({error}). "
-            f"Store a valid key with {fix} and try again."
-        )
-    if isinstance(error, NotFoundError):
-        status = error.status_code
-        # A redirect the backend did not follow, or one that never ended, is the address being
-        # wrong, as the error's own text says; the model id was never consulted. A loop has no
-        # status, so it is known by the text `LiteLLM` puts on it; a bare `NotFoundError` with
-        # no status is not one.
-        if (status is not None and 300 <= status <= 399) or REDIRECT_LOOP_HINT in str(
-            error
-        ):
-            return (
-                f"{model} is not available ({error}). Check the base URL: the server "
-                "redirected the request, so the address is wrong, not the model id."
-            )
-        # SGLang's `/generate` takes no model id, so its 404 can only be a wrong path.
-        if backend == "sglang":
-            return (
-                f"{model} is not available ({error}). Check the base URL: SGLang's "
-                "/generate takes no model id, so a 404 means the path is wrong."
-            )
-    # BadRequestError included because LiteLLM's generic BadRequestError maps to it
-    # (see _mapped_exception), and "LLM Provider NOT provided" — a garbage route — arrives
-    # that way rather than as NotFoundError.
-    # The plain class only: its subclasses (a context overflow, blocked content, a refused
-    # parameter) say the model was reached.
-    if isinstance(error, NotFoundError) or type(error) is BadRequestError:
-        # Only the litellm backend takes a provider-prefixed route; a backend that serves one
-        # provider takes that provider's own bare id, so pointing at a route would be wrong.
-        shape = (
-            "it is a LiteLLM route, provider-prefixed, e.g. 'openai/gpt-5-mini'"
-            if backend == _DEFAULT_CONSOLE_LLM_TAG
-            else f"it is a bare id as the {backend} backend spells it"
-        )
-        return f"{model} is not available ({error}). Check the model id — {shape}."
-    return f"could not validate {model}: {error}"
-
-
 def _persist_default_model(model: str, backend: str) -> str | None:
-    """Write the validated ``llm.model``/``llm.backend`` into ``~/.jaz/settings.json``,
-    preserving everything else.
+    """Write ``llm.model``/``llm.backend`` into ``~/.jaz/settings.json``, preserving
+    everything else.
 
     Returns ``None`` on success, else a short "not saved ..." note. Reports rather than
     raises: the session switch has already taken effect when this runs, and failing the
     whole operation over a read-only HOME would revoke a switch that worked.
     """
-    # Persist the pinged component's backend alongside its model: settings.json may name a
-    # different backend, and writing only the id would leave an unvalidated pair next session.
+    # Persist the backend alongside its model: settings.json may name a different backend, and
+    # writing only the id would pair the model with the wrong backend next session.
     #
     # KNOWN LIMITATION — query params already in the group (temperature, base_url, ...)
-    # survive this partial write but were dropped from the pinged component (wholesale
-    # replacement — see switch_model), so a stale one (e.g. a temperature a reasoning model
-    # rejects) validates clean here yet fails the next session's first turn. Left as-is by
-    # decision: dropping them would make switch_model silently erase unrelated llm settings,
+    # survive this partial write but were dropped from the session's component (wholesale
+    # replacement — see `_model`), so a stale one (e.g. a temperature a reasoning model
+    # rejects) works this session yet fails the next session's first turn. Left as-is by
+    # decision: dropping them would make /model silently erase unrelated llm settings,
     # and there is no principled rule for which are the model's vs the backend's. The backend
     # tag is reconciled because it is unambiguous and the dangerous case; the defaults are
     # documented rather than half-solved.
@@ -2798,71 +3643,28 @@ def _persist_default_model(model: str, backend: str) -> str | None:
     return None
 
 
-def switch_model(model: str, *, backend: str | None = None) -> None:
-    """Switch the session's model to ``model`` — after proving it works.
-
-    Sends one live, minimal request to ``model`` first. Only on success does the session
-    switch (via :func:`jaz.configure`) and the choice persist to ``~/.jaz/settings.json``
-    as the default for future sessions. On failure a :class:`ValueError` says what went
-    wrong (rejected key vs. unavailable model vs. network) and the current model stays in
-    force — a failed switch can never leave the session on a dead model.
-
-    ``model`` is the id the backend's own API expects — for the default ``litellm`` backend a
-    provider-prefixed route (``"openai/gpt-5-mini"``, ``"anthropic/claude-sonnet-5"``), for
-    ``copilot`` a bare Copilot id (``"gpt-5-mini"``). The keyword-only ``backend`` names the
-    backend to switch to (``"litellm"``, ``"copilot"``, ``"sglang"``); omitted, the session
-    keeps the backend it is already on.
-
-    Like the ``--model`` startup flag, this replaces the ``llm`` component wholesale, so
-    backend settings other than the model (``temperature``, retry knobs, ...) return to
-    their defaults.
-
-    Raises:
-        ValueError: the validation request failed, or ``backend`` names no known backend;
-            nothing was changed.
-    """
-    # The wholesale replacement mirrors _apply_config's `--model` exactly (same
-    # build_config call), by choice: preserving the rest of the current component would
-    # need per-backend reconstruction, and "setting a group replaces it" is already the
-    # config contract the helper reference teaches. The documented limitation is the
-    # honest version of that trade.
-    #
-    # The BACKEND is the one thing carried over, because a switch that silently changed it was
-    # a trap rather than a trade: a session running on `copilot` that asked for another model
-    # got a fresh *litellm* component pointed at a bare Copilot id, so the user either landed
-    # on a backend they never named (when some provider key happened to resolve) or was told
-    # to `set_credential(...)` for a provider they had deliberately not set up. Keeping the
-    # current tag makes the sentence "switch_model changes the model, not the backend" true;
-    # naming `backend` explicitly is how you change both at once. For a litellm session (the
-    # overwhelming majority) this is exactly the old behaviour, since the carried tag is
-    # "litellm".
-    if backend is None:
-        backend = _console_llm_tag(_authored_settings().get("llm"))
-    elif _resolve_console_llm(backend) is None:
-        raise ValueError(
-            f"unknown backend {backend!r}; the console knows "
-            f"{', '.join(repr(t) for t in _CONSOLE_LLM_BACKENDS)}."
-        )
-    spec = {"backend": backend, "model": model}
-    error = _ping_llm(spec)
-    if error is not None:
-        raise ValueError(_describe_ping_failure(model, error, backend)) from error
-    llm = build_config({"llm": spec}, resolvers=_CONSOLE_RESOLVERS)["llm"]
-    jaz.configure(llm=llm)
-    note = _persist_default_model(model, _console_llm_tag(llm))
-    scope = f"for this session ({note})" if note else "and saved as your default"
-    print(f"✓ switched to {model} — validated live, {scope}")
+# What LiteLLM says of a model id it can match to no provider (`/model gpt5`, with no
+# `<provider>/`). Read in the source of litellm 1.99.0 and 1.110.2,
+# `litellm_core_utils/get_llm_provider_logic.py`; `LiteLLM` raises it as a `BadRequestError`
+# (observed live on 1.110.2). A LiteLLM that words it differently loses the hint, not the
+# error.
+_NO_PROVIDER_FOR_MODEL = "LLM Provider NOT provided"
 
 
-def _llm_setup_hint(exc: BaseException) -> str | None:
-    """The one-line recovery pointer for a traceback whose root cause is an unconfigured
-    or unauthenticated LLM, or ``None`` for any other error."""
+def _llm_setup_hint(exc: BaseException, *, prompt_turn: bool = False) -> str | None:
+    """What to print under a line's error in place of its traceback when the LLM is what
+    failed: a one-line pointer at the fix for an unconfigured or unauthenticated LLM or a
+    wrong model id, an empty string for an error with no pointer to add, or ``None`` for an
+    error that keeps its traceback. A ``prompt_turn`` (a ``%`` or ``<-`` line) keeps it for no
+    LLM error."""
     # This is the other half of the fail-open startup probe (see _llm_setup_gap): the
     # console skips validation at launch, so the first real turn IS the validation, and a
     # turn that fails on setup must end with a pointer at the fix rather than a bare
-    # provider traceback. The chain is walked because the console rarely sees these
-    # errors naked — an invoke wraps and re-raises, so the AuthenticationError is usually
-    # a __cause__/__context__ ancestor of what runcode catches. Matching the
+    # provider traceback. /login and /model check nothing live (see the executive calls above
+    # `_COMMAND_LIST`), so a wrong key or model id is first discovered here. The chain is
+    # walked because the console rarely sees these errors naked — an invoke wraps and
+    # re-raises, so the AuthenticationError is usually a __cause__/__context__ ancestor of what
+    # the console catches. Matching the
     # "No LLM is configured" ValueError by message is deliberate: building a `Config` without
     # an LLM raises a plain ValueError, and matching any broader shape would stamp this hint
     # onto unrelated user errors.
@@ -2871,17 +3673,46 @@ def _llm_setup_hint(exc: BaseException) -> str | None:
     while node is not None and id(node) not in seen:
         seen.add(id(node))
         if isinstance(node, AuthenticationError):
+            # `LiteLLM` ends its own message with the pointer (which provider to /login to,
+            # or which exported or configured key was the one rejected), and a second,
+            # vaguer one beside it read as two contradictory instructions (observed live).
+            if CONSOLE_POINTER in str(node):
+                return ""
             return (
-                "Hint: the provider rejected this session's credentials — run "
-                "setup_llm() for guided setup, or ask the helper: % fix my API key"
+                "Hint: the provider rejected this session's credentials — run /login to "
+                "store a working key."
+            )
+        if isinstance(node, NotFoundError) and not _is_wrong_address(node):
+            return "Hint: the model was not found — run /model to pick another."
+        if isinstance(node, BadRequestError) and _NO_PROVIDER_FOR_MODEL in str(node):
+            return (
+                "Hint: LiteLLM could not tell which provider the model id belongs to (a "
+                "route is <provider>/<model>) — run /model to pick another."
             )
         if isinstance(node, ValueError) and "No LLM is configured" in str(node):
-            return (
-                "Hint: no model is configured — run setup_llm() for guided setup, "
-                "or ask the helper: % set up a model"
-            )
+            return "Hint: no model is configured — run /login, then /model."
         node = node.__cause__ or node.__context__
-    return None
+    # Any other error the LLM call raised (a rate limit, an outage, a rejected request), when
+    # it is a prompt turn's own: the message is the provider's account of it, and every frame
+    # under it is jaz's, the retry loop's or the provider SDK's. A Python line keeps the
+    # traceback, which is where its own functions' frames are, and in a script the only place
+    # that says which call failed (found in review).
+    return "" if prompt_turn and isinstance(exc, LLMError) else None
+
+
+def _is_wrong_address(error: NotFoundError) -> bool:
+    """Whether a 404-class error says the address is wrong rather than the model id.
+
+    A redirect the backend did not follow (or one that never ended) is the address being
+    wrong, as the error's own text says; and SGLang's ``/generate`` takes no model id, so its
+    404 can only be a wrong path. Either way a "pick another model" hint would mislead.
+    """
+    # A loop has no status, so it is known by the text `LiteLLM` puts on it.
+    status = error.status_code
+    redirected = status is not None and 300 <= status <= 399
+    if redirected or REDIRECT_LOOP_HINT in str(error):
+        return True
+    return isinstance(_authored_settings().get("llm"), SGLangLLM)
 
 
 def _menu_capable() -> bool:
@@ -2915,7 +3746,7 @@ def _read_key() -> str:
     saved = termios.tcgetattr(fd)
     try:
         # cbreak, not raw: keeps ISIG, so Ctrl-C still raises KeyboardInterrupt out of
-        # os.read — which is exactly the wizard's "skip setup" path — and the finally
+        # os.read — which is exactly the menus' "cancel" path — and the finally
         # restores the terminal on that unwind.
         tty.setcbreak(fd)
         first = os.read(fd, 1)
@@ -2944,11 +3775,13 @@ def _arrow_menu(heading: str, options: Sequence[str]) -> int:
     """Draw an arrow-key selector and return the chosen index.
 
     ↑/↓ (or k/j) move, Enter selects, a digit selects that entry directly, Esc (like
-    Ctrl-C anywhere in the wizard) raises ``KeyboardInterrupt`` to skip. Zero-dependency
-    by choice: prompt_toolkit/questionary would do this in one call but drag a heavy
-    dependency into the core install for two small menus; the ~30 lines of ANSI here are
-    the whole cost. Callers must check :func:`_menu_capable` first.
+    Ctrl-C at any prompt) raises ``KeyboardInterrupt`` to cancel. Callers must check
+    :func:`_menu_capable` first.
     """
+    # Drawn by hand, in ~30 lines of ANSI. That was chosen to keep prompt_toolkit out of the
+    # core install, which the full-screen view has since brought into it; what keeps it now
+    # is that the plain console, which a broken prompt_toolkit falls back to, needs its
+    # menus. Drawing them inside the view is #1900.
     selected = 0
     print(f"{heading}  (↑/↓ and Enter, or a number)")
 
@@ -2958,7 +3791,7 @@ def _arrow_menu(heading: str, options: Sequence[str]) -> int:
             out.write(f"\x1b[{len(options)}A")
         for index, option in enumerate(options):
             if index == selected:
-                out.write(f"\r\x1b[2K  \x1b[36m❯ {option}\x1b[0m\n")
+                out.write(f"\r\x1b[2K  {theme.paint('mark', f'❯ {option}')}\n")
             else:
                 out.write(f"\r\x1b[2K    {option}\n")
         out.flush()
@@ -2973,7 +3806,7 @@ def _arrow_menu(heading: str, options: Sequence[str]) -> int:
         elif key == "enter":
             return selected
         elif key in ("esc", "eof"):
-            # Same meaning as Ctrl-C at any wizard prompt; setup_llm catches it as skip.
+            # Same meaning as Ctrl-C at any prompt; the slash commands catch it as cancel.
             raise KeyboardInterrupt
         elif key.isdigit() and 1 <= int(key) <= len(options):
             selected = int(key) - 1
@@ -3024,26 +3857,69 @@ def _choose(heading: str, options: Sequence[str], other_prompt: str) -> str:
         return raw
 
 
+def _pick(heading: str, options: Sequence[str]) -> int:
+    """Menu under ``heading``; returns the index chosen. The arrow-key selector on a
+    capable terminal (:func:`_arrow_menu`), and elsewhere a numbered prompt at which Enter
+    takes the first."""
+    if _menu_capable():
+        return _arrow_menu(heading, options)
+    print(heading)
+    for number, option in enumerate(options, 1):
+        print(f"  {number}. {option}")
+    while True:
+        raw = input("Choice [1]: ").strip()
+        if not raw:
+            return 0
+        if raw.isascii() and raw.isdigit() and 1 <= int(raw) <= len(options):
+            return int(raw) - 1
+        print(f"Pick a number between 1 and {len(options)}.", file=sys.stderr)
+
+
 def _list_copilot_models() -> list[str]:
     """The model ids the signed-in GitHub account can use, straight from the Copilot SDK.
 
     Raises ``ImportError`` when the ``jaz-lang[copilot]`` extra is missing and
     ``AuthenticationError`` when no account is signed in; anything else propagates as-is.
     """
+
+    async def models(client: Any) -> list[str]:
+        return [m.id for m in await client.list_models()]
+
+    return _with_copilot_client(models)
+
+
+def _check_copilot_sign_in() -> None:
+    """Raise unless a GitHub account is signed in for Copilot (``ImportError`` without the
+    ``jaz-lang[copilot]`` extra, ``AuthenticationError`` when no account is signed in)."""
+
+    async def nothing(client: Any) -> None:
+        return None
+
+    _with_copilot_client(nothing)
+
+
+def _with_copilot_client(action: Any) -> Any:
+    """Start a Copilot client, check it is signed in, and return ``await action(client)``."""
     # The console's own SDK call, not a backend method: which models an account may use is
-    # wizard knowledge (the live analogue of `_MODEL_MENU`), not something a backend is. The
+    # setup knowledge (the live analogue of `_MODEL_MENU`), not something a backend is. The
     # ten lines of "start a client, check it is signed in" are also in `GitHubCopilotLLM`
     # for completions; sharing them would make the console a client of that module's
-    # internals again. One-shot, on its own loop: a listing is a single call.
+    # internals again. One-shot, on its own loop: each use is a single call.
     try:
         copilot = importlib.import_module("copilot")
     except ImportError as exc:  # pragma: no cover - the extra being absent
         raise ImportError(
-            "Listing Copilot models needs the GitHub Copilot SDK. Install it with "
+            "GitHub Copilot needs its SDK. Install it with "
             "`pip install jaz-lang[copilot]` (or `pip install github-copilot-sdk`)."
         ) from exc
+    # The SDK logs a failed request at WARNING with its traceback (observed:
+    # github-copilot-sdk 1.0.11, `copilot/_jsonrpc.py`), and with no logging configured Python's
+    # last-resort handler prints that above the menu, although each failure is already reported
+    # or handled here. A handler on the SDK's logger keeps the last resort out; a user who
+    # configures logging still gets the records, as they propagate.
+    logging.getLogger("copilot").addHandler(_COPILOT_LOG_SINK)
 
-    async def _list() -> list[str]:
+    async def run() -> Any:
         base = ensure_config_dir() / "copilot"
         base.mkdir(parents=True, exist_ok=True)
         client = copilot.CopilotClient(
@@ -3061,19 +3937,23 @@ def _list_copilot_models() -> list[str]:
                     "`/login`), or set COPILOT_GITHUB_TOKEN / GH_TOKEN. "
                     f"Runtime reported: {status.statusMessage!r}."
                 )
-            return [m.id for m in await client.list_models()]
+            return await action(client)
         finally:
             await client.stop()
 
-    return asyncio.run(_list())
+    return asyncio.run(run())
+
+
+#: One instance, so adding it on every Copilot call leaves one handler on the logger.
+_COPILOT_LOG_SINK = logging.NullHandler()
 
 
 def _copilot_model_menu() -> tuple[str, ...]:
     """The Copilot model ids to offer, live from the account when that call succeeds.
 
     Missing authentication or SDK propagates as ``AuthenticationError`` or ``ImportError``.
-    Other listing failures fall back to :data:`_COPILOT_PREFERRED_MODELS`; the selected
-    model must still pass a validation ping.
+    Other listing failures fall back to the session's own Copilot model, which is known to
+    work, followed by :data:`_COPILOT_PREFERRED_MODELS`.
     """
     # The catalogue is per-account and moves too often to curate.
     try:
@@ -3082,9 +3962,18 @@ def _copilot_model_menu() -> tuple[str, ...]:
         # Neither problem can be fixed by choosing a model.
         raise
     except Exception:
-        return _COPILOT_PREFERRED_MODELS
-    # Reordered so the cheap default leads, for the same reason `_MODEL_MENU` puts
-    # openai/gpt-5-mini first: the head of the list is what Enter picks on a first run, and
+        # An account can run completions and still be refused the listing (observed: a 403
+        # "not authorized to use this Copilot feature" on `models.list`), and the preferred ids
+        # are then a guess that account may not have.
+        session = _authored_settings().get("llm")
+        current = (
+            session.model_info.name if isinstance(session, GitHubCopilotLLM) else None
+        )
+        return tuple(
+            dict.fromkeys([*([current] if current else []), *_COPILOT_PREFERRED_MODELS])
+        )
+    # Reordered so the cheap default leads, for the reason `_MODEL_MENU` has an order at
+    # all: the head of the list is what Enter picks on a first run, and
     # Copilot returns its catalogue frontier-first — which would make a brand new user's
     # default the priciest model on their account, silently spending their AI credits.
     preferred = [m for m in _COPILOT_PREFERRED_MODELS if m in models]
@@ -3092,329 +3981,967 @@ def _copilot_model_menu() -> tuple[str, ...]:
     return tuple(ordered[:_COPILOT_MENU_LIMIT]) or _COPILOT_PREFERRED_MODELS
 
 
-def _setup_copilot() -> bool:
-    """The Copilot arm of :func:`setup_llm`: pick a model, validate it, keep it.
+# ---------------------------------------------------------------------------
+# Slash commands: /login, /logout, /model
+# ---------------------------------------------------------------------------
+# Executive calls (user), each settled on its own:
+# - 2026-10-28: model and key management are slash commands, as in Claude Code and Cursor (see
+#   `_parse_sigil` for the citations), and the console functions they replace —
+#   `set_credential`, `switch_model`, `setup_llm` — are no longer bound in the namespace: "No
+#   need for extra methods that are just deviations from the norm." Their logic lives on here
+#   and in the first-run setup. A script configures through the provider's environment
+#   variable and `jaz.configure(llm=...)`, the way Claude Code's `-p` reads ANTHROPIC_API_KEY
+#   and Cursor's scripts read CURSOR_API_KEY
+#   (https://code.claude.com/docs/en/authentication#authentication-precedence,
+#   https://cursor.com/docs/cli/reference/authentication).
+# - 2026-10-28: neither /login nor /model sends a validation request, reversing the 2026-08-19
+#   call for live validation in setup_llm/switch_model. Observed on this repo's dev machine
+#   (2026-10-28): a one-token ping took 1.0-3.6 s with a good key and 0.27 s with a bad one —
+#   "Too slow. Not worth it." A bad key or model id fails on the next turn instead, which ends
+#   with a hint naming the command that fixes it (see `_llm_setup_hint`).
+# - 2026-10-29: the command is called `login` although it stores an API key rather than
+#   signing in to an account. The user's rule was to drop /login if the name would mislead;
+#   Claude judged that it does not, because opencode's `auth login` stores provider API keys
+#   the same way (https://opencode.ai/docs/cli/), and the user went on from there.
+# - 2026-10-29: GitHub Copilot is under /login, which checks the gh sign-in, rather than only
+#   in /model (taking Claude's recommendation): log in, then pick a model, for every backend.
+# - 2026-10-29: /logout exists because it is standard: Claude Code's `/logout`, Cursor's
+#   `agent logout` and opencode's `auth logout` all remove a stored credential (citations
+#   above).
+# - 2026-10-29: a turn that fails on a bad key or model only prints the hint; nothing offers to
+#   run /login on the spot. Claude Code prints "Please run /login" and stops
+#   (https://code.claude.com/docs/en/errors); aider offers sign-in only at startup with no key
+#   at all (https://github.com/Aider-AI/aider/blob/v0.86.0/aider/onboarding.py#L79), which is
+#   what the first-run setup here does.
+#
+# - 2026-11-08: /login offers the model menu afterwards, in a session as in the first-run
+#   setup. Stopping after "Stored ..." left the session on its old backend and model with
+#   nothing saying so, which read as "login did nothing" (observed live).
+#
+# Implementation choices, not decided by the user:
+# - A model id names its backend with a `<backend>:` prefix (`copilot:gpt-5-mini`); an
+#   unprefixed id keeps the session's backend (see _split_model_choice). The menu prefixes every
+#   entry that would otherwise land on the wrong backend (LiteLLM entries off LiteLLM; Copilot
+#   entries always), so what a user sees is what they can type. A prefix cannot shadow a LiteLLM
+#   route (inferred: routes take the form `<provider>/<model>`,
+#   https://docs.litellm.ai/docs/providers, and no provider is named `litellm`, `copilot` or
+#   `sglang`).
+# - The menu lists Copilot's models only on a Copilot session or straight after `/login
+#   copilot`, because listing them starts the Copilot runtime. Any other session reaches them by
+#   typing `copilot:<id>` or by logging in to Copilot.
 
-    No key prompt — the Copilot SDK authenticates as a signed-in ``gh``/``copilot`` CLI (or
-    ``COPILOT_GITHUB_TOKEN``/``GH_TOKEN``/``GITHUB_TOKEN``), so there is nothing for the user
-    to type and nothing for jaz to store. Returns ``True`` when a working model was
-    configured; ``False`` when the extra is missing or the account is not signed in, both of
-    which are fixed outside the console.
-    """
-    try:
-        models = _copilot_model_menu()
-    except (ImportError, AuthenticationError) as exc:
-        # Report setup failures before asking for a model that could not be used.
-        print(f"{exc}", file=sys.stderr)
+_COMMAND_LIST = "/login, /logout, /model, /import, /steps, /copy, /clear or /exit"
+
+#: What a user may type for Copilot at /login or /logout.
+_COPILOT_ALIASES = frozenset({_COPILOT_CHOICE, "copilot"})
+
+
+class _CommandError(Exception):
+    """A slash command could not do what was asked; the message says why and what to do."""
+
+
+def _require_terminal(command: str, instead: str) -> None:
+    """Raise :class:`_CommandError` unless stdin is a terminal ``command`` can prompt on."""
+    # A piped stdin is rejected rather than read from: in `cat setup.jaz | jaz`, input() and
+    # getpass's stdin fallback would take the script's NEXT LINE as the answer — as a key, store
+    # it.
+    if not sys.stdin.isatty():
+        raise _CommandError(f"{command} prompts, so it needs a terminal — {instead}.")
+
+
+def _api_key_env_var(provider: str) -> str:
+    """The environment variable a provider's key is conventionally exported as."""
+    return f"{provider.upper()}_API_KEY"
+
+
+def _api_key_provider(env_var: str) -> str:
+    """The provider whose key ``env_var`` is: the inverse of :func:`_api_key_env_var`."""
+    return env_var.removesuffix("_API_KEY").lower()
+
+
+def _check_provider(provider: str) -> str:
+    """``provider`` as a known tag (``github copilot`` for any Copilot spelling), or raise."""
+    provider = provider.strip().lower()
+    if provider in _COPILOT_ALIASES:
+        return _COPILOT_CHOICE
+    # Menu picks are known-valid; only a typed tag pays litellm's ~2 s import for the
+    # authoritative provider set, keeping the menu path — the one a fresh user takes — snappy.
+    if provider in _PROVIDER_MENU:
+        return provider
+    from jaz.llm._litellm import _litellm
+
+    # EXECUTIVE CALL (user, 2026-08-15) — the valid set is EXACTLY the upstream API providers,
+    # taken from LiteLLM, and deliberately NOT unioned with `_CONSOLE_LLM_BACKENDS`. A credential
+    # is keyed by the vendor a request is authenticated against, which is never a JAZ backend
+    # tag: `resolve_credential` is only ever called with a provider — the one LiteLLM routed to
+    # (`LiteLLM._stored_api_key`) or the one the console looks up (`_stored_key`). Accepting
+    # `litellm`/`sglang` would store a key nothing ever reads and report success. The cost,
+    # accepted knowingly: a custom backend that resolves a credential under its OWN tag cannot
+    # have that key stored from the console; the file has to be edited by hand.
+    known = _known_providers(_litellm())
+    if provider in known:
+        return provider
+    # A near-miss is the whole point of the message: an alphabetical slice of ~150 providers can
+    # never contain `"openai"` for a `"opeani"` typo. Suggested rather than silently accepted:
+    # the tag is the storage key, so normalising it behind the user's back would store under a
+    # name they did not choose.
+    suggestions = difflib.get_close_matches(provider, sorted(known), n=3)
+    hint = (
+        f" Did you mean {' or '.join(repr(s) for s in suggestions)}?"
+        if suggestions
+        else f" See {_PROVIDER_LIST_URL} for the {len(known)} known providers."
+    )
+    raise _CommandError(f"Unknown provider {provider!r}.{hint}")
+
+
+#: The environment variables ``/login`` set for a key that is this session's only. They
+#: are the console's own to replace and remove, where one the user exported is not.
+_SESSION_KEYS: set[str] = set()
+
+
+def _drop_session_key(env_var: str) -> bool:
+    """Forget the key ``/login`` put in ``env_var`` for this session; whether there was one."""
+    if env_var not in _SESSION_KEYS:
         return False
-    prompt = "Copilot model id (e.g. gpt-5-mini): "
-    model = ""
-    while True:
-        if not model:
-            model = _choose("Choose a Copilot model:", models, prompt)
-        print(f"Checking {model}…")
-        error = _ping_llm({"backend": "copilot", "model": model})
-        if error is None:
-            break
-        print(_describe_ping_failure(model, error, "copilot"), file=sys.stderr)
-        if isinstance(error, AuthenticationError):
-            # Not re-promptable: there is no key to retype, and the fix (`gh auth login`)
-            # happens in another terminal. The backend's own message already said so — printed
-            # above — so this ends the wizard cleanly instead of looping the model menu over a
-            # model that was never the problem. (The other unfixable-here failure, a missing
-            # SDK, cannot reach this line: listing the models above imports it first.)
-            return False
-        model = ""
-
-    llm = build_config(
-        {"llm": {"backend": "copilot", "model": model}}, resolvers=_CONSOLE_RESOLVERS
-    )["llm"]
-    jaz.configure(llm=llm)
-    # The tag is read off the built component, like the litellm arm, rather than written as a
-    # literal — one source of truth for object -> name.
-    note = _persist_default_model(model, _console_llm_tag(llm))
-    suffix = f" for this session ({note})" if note else " and saved as your default"
-    print(f"✓ Copilot {model} is ready{suffix}.")
+    _SESSION_KEYS.discard(env_var)
+    os.environ.pop(env_var, None)
     return True
 
 
-def setup_llm() -> bool:
-    """Interactive LLM setup: choose a provider, store its API key, choose a model — all
-    validated with a live request before anything is kept.
+_STORE_SESSION = "No, use it for this session only"
+_STORE_CANCEL = "Cancel"
+#: What may be done with a key just entered at ``/login``.
+_STORE_CHOICES = ("Yes, store it", _STORE_SESSION, _STORE_CANCEL)
 
-    Runs automatically when an interactive session starts without a usable LLM, and can be
-    re-run anytime (directly, or via a ``%`` request) to add another provider or change
-    models. Provider and model are menus of the common choices — arrow keys + Enter on a
-    capable terminal, a numbered prompt elsewhere — with an "other" entry for any LiteLLM
-    provider tag / model route. The API key is read with hidden input: with a key already
-    stored, Enter keeps it and typing replaces it; a key exported in the environment is
-    used as-is (it outranks the store — change the variable to change the key). A stored
-    key that turns out stale is recoverable in-flow: the validation step rejects it and
-    re-prompts for a fresh one. One live, minimal request validates the key+model pair; on success the
-    key lands in ``~/.jaz/credentials.json``, the model in ``~/.jaz/settings.json``, and
-    the running session is reconfigured. Ctrl-C (or Ctrl-D) at any prompt skips setup and
-    changes nothing.
 
-    Choosing **github copilot** configures the Copilot backend instead of a LiteLLM route:
-    it needs no API key (it uses your signed-in ``gh``/``copilot`` CLI and bills GitHub AI
-    credits), just the ``jaz-lang[copilot]`` extra, and offers your account's own model ids.
+def _login(provider: str | None) -> str | None:
+    """Store an API key for ``provider``, or check the Copilot sign-in.
 
-    Returns ``True`` when a working model was configured, ``False`` when skipped.
-
-    Raises:
-        RuntimeError: stdin is not a tty — the wizard prompts, so it is interactive-only.
+    Without ``provider`` it offers a menu. The key is read with hidden input; with a key
+    already stored, Enter keeps it. Before a key is stored the user is told where and asked:
+    they may store it, use it for this session only (it is set in this process's
+    environment, and nothing is written), or cancel. A key exported in the environment
+    outranks the store, so this says so and stores nothing. Returns the provider once it is
+    ready to use, or ``None`` when the user cancelled.
     """
-    # Single-key providers only, by scope: the wizard's model is "one key, one variable"
-    # (openai/anthropic/gemini/...). Multi-variable providers (azure) and non-key auth
-    # (bedrock, vertex_ai) need their environment configured by hand — the wizard's ping
-    # will fail with the provider's own message rather than pretending to cover them.
-    # Copilot is the one exception, and is a menu entry rather than a provider tag: it is a
-    # different *backend*, not a route (see _COPILOT_CHOICE).
-    if not sys.stdin.isatty():
-        # Mirrors set_credential's non-tty rejection, and for the same reason: with stdin
-        # piped, input()/getpass would swallow script lines as answers.
-        raise RuntimeError(
-            "setup_llm() is interactive-only — it prompts for a provider, key and model. "
-            "In scripts, use set_credential(provider, api_key=...) and jaz.configure(...)."
-        )
+    # Asked before storing at a beta tester's request (2026-11-25): the key is a third
+    # party's, "right now it informs after storing creds, we should ask permission before
+    # storing coz someone would want to just keep in in env var". That a refusal may still
+    # use the key for the session is an implementation choice, not decided by the user: a
+    # first run that ends at "no" would otherwise have no model to talk to.
+    # Hidden input rather than an argument: the console saves every typed line to
+    # ~/.jaz/history, so a key typed on the command line would land in a plaintext file the user
+    # will never think to clean. `getpass` reads from the terminal, not through readline.
+    #
+    # The store is written through the underscore-private `_set_credential` deliberately: the
+    # store's published surface is read-only, and the console is its one sanctioned writer (see
+    # the rule beside `"credentials"` in `jaz/__init__.py:__all__`).
+    from jaz.credentials import _set_credential
+
+    # A terminal is required only where something is read from it, so `/login copilot` and a
+    # provider whose key is exported work in a script.
     try:
-        while True:
+        if provider is None:
+            _require_terminal("/login", "name the provider, e.g. /login openai")
             provider = _choose(
-                "Choose a provider:",
+                "Log in to:",
                 _PROVIDER_MENU,
                 f"Provider tag (see {_PROVIDER_LIST_URL}): ",
-            ).lower()
-            # Menu picks are known-valid; only a typed/custom tag pays litellm's ~2 s
-            # import for the authoritative provider set. That keeps the menu path — the
-            # one a fresh user takes — snappy, and is why this import sits here rather
-            # than at the top of the wizard.
-            if provider in _PROVIDER_MENU:
-                break
-            from jaz.llm._litellm import _litellm
-
-            known = _known_providers(_litellm())
-            if provider in known:
-                break
-            suggestions = difflib.get_close_matches(provider, sorted(known), n=3)
-            hint = (
-                f" Did you mean {' or '.join(repr(s) for s in suggestions)}?"
-                if suggestions
-                else f" See {_PROVIDER_LIST_URL}."
             )
-            print(f"Unknown provider {provider!r}.{hint}", file=sys.stderr)
-
+        provider = _check_provider(provider)
         if provider == _COPILOT_CHOICE:
-            # Inside the try so Ctrl-C at its prompts lands on the same "nothing was
-            # changed" skip as every other arm.
-            return _setup_copilot()
-
-        # A key that already resolves is offered, not silently reused: Enter keeps it (the
-        # wizard also runs for the "model missing, key present" gap, where re-typing a
-        # working key would read as "jaz lost my key"), typing replaces it — the
-        # replace-or-stale path a reuse-only flow left the user no way into. On Enter,
-        # `api_key` stays None, so the ping resolves the key the way a real turn would and
-        # nothing is re-stored; and a key that turns out stale still self-heals below (the
-        # ping fails AuthenticationError -> re-prompt -> the working key is stored).
-        #
-        # The env var is checked BEFORE the stored file because that is the runtime
-        # precedence (explicit > env > file — see jaz/credentials.py): with both present,
-        # a real turn uses the env key, so naming the stored one here would validate a
-        # different key than the session runs on. No replace offer on the env path — a
-        # replacement would go to the file, which the exported var outranks; the message
-        # names the variable to change instead (the trap credentials.py documents).
-        api_key: str | None = None
-        env_var = f"{provider.upper()}_API_KEY"
-        if os.environ.get(env_var):
+            try:
+                _check_copilot_sign_in()
+            except (ImportError, AuthenticationError) as exc:
+                raise _CommandError(f"/login: {exc}") from exc
+            # There is nothing to store: the Copilot SDK authenticates as a signed-in
+            # `gh`/`copilot` CLI (or COPILOT_GITHUB_TOKEN/GH_TOKEN/GITHUB_TOKEN).
+            _confirm("Signed in to GitHub Copilot.")
+            return provider
+        # The env var is checked BEFORE the stored file because that is the runtime precedence
+        # (explicit > env > file — see jaz/credentials.py): a key stored here would never be
+        # used while the export stands.
+        env_var = _api_key_env_var(provider)
+        # A variable `/login` set itself is this session's key, which it may replace.
+        if os.environ.get(env_var) and env_var not in _SESSION_KEYS:
             print(
                 f"Using the key exported as {env_var} (it outranks any stored key; "
-                f"change or unset that variable to use a different one)."
+                "change or unset that variable to use a different one)."
             )
+            return provider
+        _require_terminal(
+            "/login", f"export the provider's API key instead ({env_var})"
+        )
+        store = credentials_path()
+        print(
+            f"jaz can keep the key in {store}, where later sessions find it. It asks "
+            f"before it stores anything; to supply the key yourself instead, cancel with "
+            f"Ctrl-C and export {env_var}."
+        )
+        if env_var in _SESSION_KEYS:
+            api_key = getpass.getpass(
+                f"API key for {provider} [Enter keeps this session's key]: "
+            ).strip()
+            if not api_key:
+                print(f"Kept the {provider} key this session is using.")
+                return provider
         elif _stored_key(provider):
-            api_key = (
-                getpass.getpass(
-                    f"API key for {provider} [Enter keeps the stored key]: "
-                ).strip()
-                or None
-            )
+            api_key = getpass.getpass(
+                f"API key for {provider} [Enter keeps the stored key]: "
+            ).strip()
+            if not api_key:
+                print(f"Kept the stored {provider} key.")
+                return provider
         else:
             while not (
                 api_key := getpass.getpass(
-                    f"API key for {provider} (Ctrl-C to skip setup): "
+                    f"API key for {provider} (Ctrl-C to cancel): "
                 ).strip()
             ):
                 pass
-
-        model_menu = _MODEL_MENU.get(provider)
-        custom_prompt = f"Model id (a LiteLLM route, e.g. {provider}/<model-id>): "
-        # `model` persists across iterations so a rejected KEY re-pings the SAME model
-        # rather than re-opening the model menu: only an unavailable model clears it to
-        # re-prompt. This is the "rejected key re-prompts the key, unavailable model
-        # re-prompts the model" split the docstring promises — re-choosing the model on a
-        # bad key would make the user re-pick one that was already fine.
-        model = ""
-        while True:
-            if not model:
-                if model_menu:
-                    model = _choose("Choose a model:", model_menu, custom_prompt)
-                else:
-                    # A provider off the curated menus has no list to offer; the free-text
-                    # prompt at least shows the route shape.
-                    model = input(custom_prompt).strip()
-                if not model:
-                    continue
-            print(f"Checking {model}…")
-            error = _ping_llm({"model": model}, api_key=api_key)
-            if error is None:
-                break
-            print(_describe_ping_failure(model, error), file=sys.stderr)
-            if not isinstance(error, AuthenticationError):
-                # The model, not the key, was rejected — clear it to re-prompt the model
-                # and keep the key that resolved fine.
-                model = ""
-                continue
-            if api_key is None:
-                # The rejected key was resolved from the environment or the stored file,
-                # not typed this run — the user may not know a key was even in play, and an
-                # empty answer would only re-try the same rejected key. Name the source and
-                # require a real replacement.
-                source = (
-                    f"exported as {env_var}"
-                    if os.environ.get(env_var)
-                    else "in your stored credentials"
-                )
-                print(f"The key {source} was rejected.", file=sys.stderr)
-                while not (
-                    api_key := getpass.getpass(
-                        f"API key for {provider} (Ctrl-C to skip setup): "
-                    ).strip()
-                ):
-                    pass
-            else:
-                # A key typed this run: entering nothing keeps the previous candidate
-                # (maybe the failure was transient on the provider side).
-                api_key = (
-                    getpass.getpass(
-                        f"API key for {provider} (Ctrl-C to skip setup): "
-                    ).strip()
-                    or api_key
-                )
+        choice = _pick(f"Store this key in {store}?", _STORE_CHOICES)
     except (KeyboardInterrupt, EOFError):
+        print("\n/login cancelled — nothing was changed.", file=sys.stderr)
+        return None
+    if choice == _STORE_CHOICES.index(_STORE_CANCEL):
+        print("/login cancelled — nothing was changed.", file=sys.stderr)
+        return None
+    if choice == _STORE_CHOICES.index(_STORE_SESSION):
+        # Where every backend looks before the stored file (see the precedence above).
+        os.environ[env_var] = api_key
+        _SESSION_KEYS.add(env_var)
         print(
-            "\nSetup skipped — nothing was changed. Run setup_llm() anytime, or ask the "
-            "helper, e.g. `% set up my anthropic key`.",
-            file=sys.stderr,
+            f"Using the {provider} key for this session only (as {env_var}); nothing "
+            "was stored."
         )
-        return False
+        return provider
+    try:
+        location = _set_credential(provider, api_key)
+    except ValueError as exc:  # a malformed credentials file
+        raise _CommandError(f"/login: {exc}") from exc
+    # A key kept for the session until now would outrank the one just stored.
+    _drop_session_key(env_var)
+    # Confirmed with the location, never the value: echoing a key someone just took care not to
+    # display would defeat the hidden prompt.
+    print(f"Stored {provider} api_key in {location}")
+    return provider
 
-    # Kept only now, after the live validation: the key (when newly collected), the model
-    # as the persistent default, and the running session's config — in that order, so a
-    # failure in the middle can only under-persist, never activate an unvalidated pair.
-    if api_key:
-        # The same sanctioned-writer route set_credential takes (see the comment there);
-        # provider validity is already guaranteed by the menu/known check above.
-        from jaz.credentials import _set_credential as _store_credential
 
-        location = _store_credential(provider, api_key)
-        print(f"Stored {provider} api_key in {location}")
-        if os.environ.get(env_var) and os.environ[env_var] != api_key:
-            # A new key was collected while the provider's env var held a different one —
-            # the stale-export case the auth-failure re-prompt lands in. The ping passed
-            # only because it carried the key explicitly; real turns resolve env over
-            # file, so without this the session would run on the stale export right after
-            # printing ✓. Rewriting os.environ makes the validated key the operative one
-            # for THIS process; the shell that exported it is out of reach, hence the
-            # pointer at the profile for future sessions.
-            os.environ[env_var] = api_key
-            print(
-                f"Note: {env_var} was exported with a different key, which would have "
-                f"overridden the one just validated. Updated it for this session — fix "
-                f"the export in your shell profile for future ones."
-            )
-    # Built without the candidate key: the key is in the store now, and a backend that
-    # resolves it per call is what the next session gets too.
-    llm = build_config({"llm": {"model": model}}, resolvers=_CONSOLE_RESOLVERS)["llm"]
+def _login_command(provider: str | None) -> None:
+    """``/login [provider]``: log in (see :func:`_login`), then offer the model menu, with that
+    provider's models first.
+
+    The menu is skipped when stdin is not a terminal, where a script names its model with
+    ``/model <id>``.
+    """
+    logged_in = _login(provider)
+    if logged_in is not None and sys.stdin.isatty():
+        _model(None, lead=logged_in)
+
+
+def _stored_providers() -> list[str]:
+    """The providers with an API key in the credentials store, sorted."""
+    from jaz.credentials import API_KEY_FIELD, load_credentials
+
+    try:
+        stored = load_credentials()
+    except ValueError as exc:
+        raise _CommandError(str(exc)) from exc
+    return sorted(p for p, entry in stored.items() if entry.get(API_KEY_FIELD))
+
+
+def _logout(provider: str | None) -> None:
+    """``/logout [provider]``: remove ``provider``'s stored API key, and the one ``/login``
+    kept for this session only.
+
+    Without ``provider`` it offers a menu of the providers with a stored key or one kept
+    for this session. Copilot has no stored credential, so ``/logout copilot`` says how to
+    sign out of GitHub instead.
+    """
+    from jaz.credentials import _delete_credential, credentials_path
+
+    if provider is None:
+        _require_terminal("/logout", "name the provider, e.g. /logout openai")
+        # A key kept for this session only is in no file, and is offered beside the stored
+        # ones: it is as much what `/logout` removes.
+        kept = {_api_key_provider(env_var) for env_var in _SESSION_KEYS}
+        offered = sorted({*_stored_providers(), *kept})
+        if not offered:
+            print(f"No API keys are stored in {credentials_path()}.")
+            return
+        try:
+            provider = _choose("Log out of:", offered, "Provider tag: ")
+        except (KeyboardInterrupt, EOFError):
+            print("\n/logout cancelled — nothing was changed.", file=sys.stderr)
+            return
+    provider = provider.strip().lower()
+    if provider in _COPILOT_ALIASES:
+        print(
+            "jaz stores no GitHub Copilot credential — it uses your gh sign-in. "
+            "Run `gh auth logout` to sign out."
+        )
+        return
+    try:
+        location = _delete_credential(provider)
+    except ValueError as exc:
+        raise _CommandError(str(exc)) from exc
+    env_var = _api_key_env_var(provider)
+    if _drop_session_key(env_var):
+        print(f"Dropped the {provider} key this session was using.")
+    elif location is None:
+        print(f"No {provider} key is stored.")
+    if location is not None:
+        print(f"Removed the stored {provider} key from {location}")
+    if os.environ.get(env_var):
+        print(f"Note: {env_var} is still exported, so {provider} keeps working.")
+
+
+def _keyless_menu_provider(tag: str, model: str) -> str | None:
+    """The provider of ``model`` when it is one the console's menu knows and the console
+    finds no API key for it; else ``None``.
+
+    That is a LiteLLM route (``tag`` is ``"litellm"``) whose ``<provider>/`` prefix is on the
+    menu, with no key stored and none exported as ``<PROVIDER>_API_KEY`` — the test that
+    decides whether the menu offers that provider's models. Any other route or backend is not
+    judged.
+    """
+    # Executive call (user, 2026-11-20): when no key is found, the agent's `set_model` is
+    # refused before the user is asked, and the user's own `/model <id>` switches and says what
+    # was not found (see `_model`). Chosen over refusing both, the user's first answer the
+    # same day, and over no check. An approved `set_model("litellm:openai/...")` on a session
+    # with no OpenAI key had been saved as the default, and every later turn failed (observed
+    # live); but "none found" is not "cannot run", so a refusal of the user's own command
+    # could block a model that works. Read in litellm 1.110.2's source:
+    # `llms/gemini/common_utils.py` reads GOOGLE_API_KEY before GEMINI_API_KEY, and
+    # `llms/anthropic/common_utils.py` falls back to ANTHROPIC_AUTH_TOKEN.
+    # This is not the validation request the 2026-10-28 call above removed: nothing is sent,
+    # and LiteLLM is not asked.
+    #
+    # Implementation choice, not decided by the user: only the menu's providers are judged, by
+    # the console's own test. LiteLLM's `validate_environment` was tried for every provider and
+    # dropped. Observed in review with litellm 1.99.0: it reported a missing key for routes
+    # that then completed against a local stub (`together_ai/` with TOGETHER_API_KEY,
+    # `huggingface/` with HF_TOKEN), and it started a device-code login for a
+    # `github_copilot/` route.
+    #
+    if tag != "litellm":
+        return None
+    provider = model.partition("/")[0]
+    if provider in _MODEL_MENU and not _has_api_key(provider):
+        return provider
+    return None
+
+
+def _no_key_found(provider: str) -> str:
+    return f"no {provider} key is stored, or exported as {_api_key_env_var(provider)}"
+
+
+def _has_api_key(provider: str) -> bool:
+    """Whether a key for ``provider`` is exported or stored."""
+    return bool(os.environ.get(_api_key_env_var(provider)) or _stored_key(provider))
+
+
+def _model_options(lead: str | None = None) -> list[str]:
+    """The model ids the ``/model`` menu offers, spelled as ``/model`` takes them.
+
+    ``lead`` is the provider just logged in to; its models come first when the menu has any
+    for it, then the session's backend's, then the rest.
+    """
+    session = _console_llm_tag(_authored_settings().get("llm"))
+    groups: dict[str, list[str]] = {
+        provider: [m if session == "litellm" else f"litellm:{m}" for m in models]
+        for provider, models in _MODEL_MENU.items()
+        if _has_api_key(provider)
+    }
+    if session == "copilot" or lead == _COPILOT_CHOICE:
+        try:
+            groups[_COPILOT_CHOICE] = [f"copilot:{m}" for m in _copilot_model_menu()]
+        except (ImportError, AuthenticationError):
+            pass
+    on_session_backend = {
+        provider: (provider == _COPILOT_CHOICE) == (session == "copilot")
+        for provider in groups
+    }
+    order = sorted(groups, key=lambda g: (g != lead, not on_session_backend[g]))
+    return [entry for provider in order for entry in groups[provider]]
+
+
+def _split_model_choice(choice: str) -> tuple[str, str]:
+    """``(backend tag, model id)`` for a ``/model`` choice: a ``<backend>:`` prefix
+    (``copilot:``, ``litellm:``) names its backend, and an unprefixed id keeps the session's."""
+    # Executive call (user, 2026-10-30): an unprefixed id keeps the session's backend, as the
+    # `--model` flag does (see _apply_config), chosen over always meaning LiteLLM, under which
+    # `/model gpt-5` on a Copilot session silently became a LiteLLM route and was saved.
+    tag, sep, model = choice.strip().partition(":")
+    if sep and tag in _CONSOLE_LLM_BACKENDS:
+        return tag, model.strip()
+    return _console_llm_tag(_authored_settings().get("llm")), choice.strip()
+
+
+def _resolve_model(choice: str) -> tuple[Any, str, str]:
+    """``(backend, backend tag, model id)`` for a ``/model`` choice.
+
+    Raises:
+        ValueError: The backend cannot be built with that id (an empty one, say), or the id
+            contains a character that does not print.
+    """
+    # An id is shown to the user for approval when an agent asks for it (`set_model`), and a
+    # carriage return or an escape sequence in it could redraw that line to name another model.
+    if not choice.isprintable():
+        raise ValueError("a model id cannot contain control characters")
+    tag, model = _split_model_choice(choice)
+    try:
+        llm = build_config(
+            {"llm": {"backend": tag, "model": model}}, resolvers=_CONSOLE_RESOLVERS
+        )["llm"]
+    except TypeError as exc:
+        raise ValueError(str(exc)) from exc
+    return llm, tag, model
+
+
+def _apply_model(llm: Any, tag: str, model: str, choice: str) -> str:
+    """Make ``llm`` the session's backend and save it as the default; return the line that
+    says so. Like the ``--model`` flag this replaces the ``llm`` component wholesale, so other
+    backend settings (``temperature``, retry knobs, ...) return to their defaults."""
     jaz.configure(llm=llm)
-    note = _persist_default_model(model, _console_llm_tag(llm))
-    suffix = f" for this session ({note})" if note else " and saved as your default"
-    print(f"✓ {model} is ready{suffix}.")
-    return True
+    note = _persist_default_model(model, tag)
+    scope = f"for this session ({note})" if note else "and saved as your default"
+    return f"Switched to {choice} {scope}."
+
+
+def _model(choice: str | None, *, lead: str | None = None) -> None:
+    """``/model [id]``: switch the session's model and save it as the default.
+
+    Without ``id`` it offers a menu of the models the logged-in providers have (see
+    :func:`_model_options`; ``lead`` is passed on to it). An id runs on the session's backend;
+    prefix it to switch backend (``copilot:gpt-5-mini``, ``litellm:openai/gpt-5-mini``,
+    ``sglang:<model>``). Nothing is sent to check the model: a wrong id fails the next turn,
+    with a hint to run ``/model`` again. When the console finds no API key for the model's
+    provider (see :func:`_keyless_menu_provider`) the switch still happens, with a note
+    pointing at ``/login``. What is typed at the menu or at the prompt for an id is refused
+    when it starts with ``/``, as a command typed in the wrong place; with no menu to offer,
+    Enter at the prompt cancels.
+    """
+    if choice is None:
+        _require_terminal(
+            "/model", f"name the model, e.g. /model {_MODEL_MENU['openai'][0]}"
+        )
+        options = _model_options(lead)
+        prompt = (
+            "Model id (on this backend, or prefixed: litellm:<route>, copilot:<id>): "
+        )
+        cancelled = "/model cancelled — the model was not changed."
+        try:
+            if options:
+                choice = _choose("Choose a model:", options, prompt)
+            else:
+                print(
+                    "No logged-in provider has a model list here (the menu knows "
+                    f"{', '.join(_PROVIDER_MENU)}). Type a model id, or press Enter to "
+                    "cancel."
+                )
+                choice = input(prompt).strip()
+        except (KeyboardInterrupt, EOFError):
+            print(f"\n{cancelled}", file=sys.stderr)
+            return
+        if not choice:
+            print(cancelled, file=sys.stderr)
+            return
+        # A command typed where the id was asked for (observed live: `/login`, which the line
+        # above then named, became the saved default and failed the next turn). Only here:
+        # `/model /models/llama` on the command line names an id that starts with `/`.
+        if choice.startswith("/"):
+            raise _CommandError(
+                f"/model: {choice} looks like a console command typed at the model prompt "
+                "— the model was not changed. Run a command at the console's prompt; for a model "
+                f"id that starts with /, run /model {choice}."
+            )
+    try:
+        llm, tag, model = _resolve_model(choice)
+    except ValueError as exc:
+        raise _CommandError(f"/model: {exc}") from exc
+    _confirm(_apply_model(llm, tag, model, choice.strip()))
+    provider = _keyless_menu_provider(tag, model)
+    if provider is not None:
+        print(
+            f"Note: {_no_key_found(provider)}. If the next turn fails, run /login {provider}."
+        )
+
+
+def _session_model() -> str:
+    """The id of the session's model as jaz's own backends keep it, or ``""`` when no
+    model is configured or the backend is one that keeps it elsewhere."""
+    # Read off the backend's `_model` and not its `model_info.name`, which for `LiteLLM`
+    # reads LiteLLM's model map and so imports litellm, at a prompt that is otherwise drawn
+    # without it.
+    return str(getattr(_authored_settings().get("llm"), "_model", "") or "")
+
+
+def _steps(argument: str | None) -> None:
+    """``/steps``: print the steps of the last line that had any — each one's code, what it
+    showed the agent (up to ``_STEP_OUTPUT_CAP`` characters) and how it ended."""
+    if argument is not None:
+        raise _CommandError(
+            "/steps takes no argument — it shows the last turn's steps."
+        )
+    if not _ACTIVE_PROGRESS:
+        raise _CommandError(
+            "/steps: steps are kept only while the live step display is on (a terminal, "
+            "without --no-progress)."
+        )
+    steps = _ACTIVE_PROGRESS[-1].last_steps
+    print(_render_steps(steps) if steps else "No agent steps yet in this session.")
+
+
+def _clipboard_command(*, paste: bool = False) -> list[str] | None:
+    """The command on this machine that copies its standard input to the clipboard, or with
+    ``paste`` prints the clipboard; ``None`` when there is none."""
+    # - `pbcopy` "takes the standard input and places it in the specified pasteboard", the
+    #   general one by default, and `pbpaste` "writes it to the standard output" (observed:
+    #   `man pbcopy`, macOS 15.6).
+    # - `wl-copy` copies its standard input, by the README's examples (`ls ~/Downloads |
+    #   wl-copy`, https://github.com/bugaevc/wl-clipboard/blob/v2.3.0/README.md). That
+    #   `wl-paste` prints the clipboard is inferred from the same page.
+    # - `xclip -selection clipboard` uses XA_CLIPBOARD and not the default XA_PRIMARY; it
+    #   reads "from standard in if no files are specified", and `-o` is "print the selection
+    #   to standard out" (https://github.com/astrand/xclip/blob/0.13/xclip.1).
+    tools: list[tuple[list[str], list[str]]] = []
+    if sys.platform == "darwin":
+        tools.append((["pbcopy"], ["pbpaste"]))
+    if os.environ.get("WAYLAND_DISPLAY"):
+        tools.append((["wl-copy"], ["wl-paste"]))
+    if os.environ.get("DISPLAY"):
+        selection = ["xclip", "-selection", "clipboard"]
+        tools.append((selection, [*selection, "-o"]))
+    for copy, read in tools:
+        if shutil.which(copy[0]):
+            return read if paste else copy
+    return None
+
+
+# `pbcopy` and `pbpaste` "use locale environment variables to determine the encoding to be
+# used for input and output", and `LANG=en_US.UTF-8` "will cause pbcopy and pbpaste to use
+# UTF-8" (observed: `man pbcopy`, macOS 15.6). `LC_ALL` is set so that no other locale
+# variable of the session's outranks it.
+_CLIPBOARD_LOCALE = {"LC_ALL": "en_US.UTF-8"}
+
+#: How long a clipboard command may take.
+_CLIPBOARD_TIMEOUT = 5
+
+
+def _over_ssh() -> bool:
+    """Whether the session runs on another machine than the terminal, whose clipboard a
+    command here would not reach."""
+    return bool(os.environ.get("SSH_CONNECTION") or os.environ.get("SSH_TTY"))
+
+
+def _copy_to_clipboard(text: str, terminal: TextIO | None = None) -> str | None:
+    """Copy ``text`` to the user's clipboard. Returns how it went: ``"clipboard"`` when a
+    command on this machine took it, ``"terminal"`` when it was sent to ``terminal`` to copy
+    (which a terminal does not confirm), and ``None`` when there was neither."""
+    # The ladder Claude Code documents for its own copy: "On a local session it runs a
+    # native clipboard tool ... Over SSH it falls back to OSC 52 escape sequences"
+    # (https://code.claude.com/docs/en/fullscreen#use-the-mouse). OSC 52 sets the selection
+    # named by its first parameter (`c`, the clipboard) to its second, "a string encoded in
+    # base64", and "XTerm accepts either BEL or ST for terminating OSC sequences"
+    # (https://invisible-island.net/xterm/ctlseqs/ctlseqs.html#h3-Operating-System-Commands).
+    #
+    # tmux, of its `set-clipboard` option, whose default is `external`: "`external` only
+    # makes tmux set the clipboard and forbids applications inside from doing so", and "`on`
+    # both makes tmux set the clipboard for the outside terminal, and allows applications
+    # inside tmux to set tmux's clipboard"
+    # (https://github.com/tmux/tmux/wiki/Clipboard#changing-set-clipboard). That the
+    # sequence written here is what the page means by an application setting the clipboard
+    # is inferred: the sentence does not name OSC 52.
+    command = None if _over_ssh() else _clipboard_command()
+    if command is not None:
+        try:
+            subprocess.run(
+                command,
+                input=text.encode(),
+                env={**os.environ, **_CLIPBOARD_LOCALE},
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=_CLIPBOARD_TIMEOUT,
+                check=True,
+            )
+            return "clipboard"
+        except (OSError, subprocess.SubprocessError):
+            pass
+    if terminal is None:
+        # The view's stream stands in for the terminal it draws on (`_Stream.terminal`).
+        terminal = getattr(sys.stdout, "terminal", sys.stdout)
+    if terminal is None or not _is_terminal(terminal):
+        return None
+    terminal.write(f"\x1b]52;c;{base64.b64encode(text.encode()).decode('ascii')}\x07")
+    terminal.flush()
+    return "terminal"
+
+
+def _clipboard_text() -> str | None:
+    """The text on the clipboard of this machine, or ``None`` when no command here reads
+    it."""
+    command = None if _over_ssh() else _clipboard_command(paste=True)
+    if command is None:
+        return None
+    try:
+        done = subprocess.run(
+            command,
+            env={**os.environ, **_CLIPBOARD_LOCALE},
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            timeout=_CLIPBOARD_TIMEOUT,
+            check=True,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return done.stdout.decode(errors="replace")
+
+
+def _copied(how: str, what: str) -> str:
+    """What to say of a copy that went ``how`` (:func:`_copy_to_clipboard`)."""
+    if how == "clipboard":
+        return f"Copied {what}."
+    return f"Sent {what} to the terminal to copy."
+
+
+_NO_CLIPBOARD = (
+    "found no way to the clipboard: no pbcopy, wl-copy or xclip, and no terminal to send "
+    "it through"
+)
+
+
+#: What ``/copy`` takes in place of a number: the last turn's steps, as their code alone or
+#: with what each showed, with the words for it.
+_COPIED_STEPS: dict[str, tuple[Callable[[Sequence[_Step]], str], str]] = {
+    "code": (_steps_code, "the steps' code"),
+    "steps": (_steps_record, "the steps' code and output"),
+}
+
+
+def _copy(argument: str | None) -> None:
+    """``/copy [N]``: copy the last answer shown to the clipboard, or the ``N``\\ th last.
+    ``/copy code`` copies the code of the last turn's steps as one block, and ``/copy
+    steps`` their code with what each showed under it."""
+    if argument is not None and argument.lower() in _COPIED_STEPS:
+        render, what = _COPIED_STEPS[argument.lower()]
+        steps = _ACTIVE_PROGRESS[-1].last_steps if _ACTIVE_PROGRESS else []
+        if not steps:
+            raise _CommandError(
+                f"/copy {argument.lower()}: no turn of this session has steps to copy "
+                "(they are kept while the live step display is on)."
+            )
+        how = _copy_to_clipboard(render(steps))
+        if how is None:
+            raise _CommandError(f"/copy: {_NO_CLIPBOARD}.")
+        _confirm(_copied(how, what))
+        return
+    # The command Claude Code has for the same: "Copy the last assistant response to
+    # clipboard. Pass a number `N` to copy the Nth-latest response"
+    # (https://code.claude.com/docs/en/commands, the `/copy` row).
+    back = 1
+    if argument is not None:
+        # `isdigit` alone takes "²", which `int` does not.
+        if not (argument.isascii() and argument.isdigit()) or int(argument) < 1:
+            raise _CommandError(
+                "/copy takes a number, code or steps: /copy 2 copies the answer before "
+                "the last, /copy code the last turn's code, /copy steps its code and "
+                "output."
+            )
+        back = int(argument)
+    if not _ANSWERS:
+        raise _CommandError("/copy: no answer has been shown in this session yet.")
+    if back > len(_ANSWERS):
+        shown = len(_ANSWERS)
+        raise _CommandError(
+            f"/copy: there is no answer {back} back. {shown} "
+            f"{'has' if shown == 1 else 'have'} been shown that can be copied (the last "
+            f"{_ANSWERS.maxlen} are kept)."
+        )
+    text = _ANSWERS[-back]
+    how = _copy_to_clipboard(text)
+    if how is None:
+        raise _CommandError(f"/copy: {_NO_CLIPBOARD}.")
+    _confirm(_copied(how, f"the answer ({len(text):,} characters)"))
+
+
+def _exit(argument: str | None) -> None:
+    """``/exit``: end the session, as ``exit()`` does in Python."""
+    raise SystemExit(0)
+
+
+def _clear(session: _Session | None, argument: str | None) -> None:
+    """``/clear``: start a new conversation with the agent. The session's variables stay."""
+    if argument is not None:
+        raise _CommandError(
+            "/clear takes no argument — it starts a new conversation and keeps the "
+            "variables."
+        )
+    if session is None:
+        raise _CommandError("/clear: there is no session here to clear.")
+    session.clear()
+    _confirm("Started a new conversation. The session's variables are kept.")
+
+
+def _shown_to_user(path: Any) -> str:
+    """``path`` as the console shows it: relative to the working directory, or under ``~``."""
+    for base, prefix in ((Path.cwd(), ""), (_console_context._home(), "~/")):
+        try:
+            return prefix + path.relative_to(base).as_posix()
+        except ValueError:
+            continue
+    return path.as_posix()
+
+
+def _source_row(item: _console_context.Found, state: str = "", width: int = 15) -> str:
+    """One location as a menu lists it: whose it is, in a column ``width`` wide, what it
+    holds, and where."""
+    row = (
+        f"{item.location.tool:<{width}} {item.what:<14} "
+        f"{_shown_to_user(item.location.path)}"
+    )
+    return f"{row}  ({state})" if state else row
+
+
+def _ask_about_sources(
+    items: Sequence[_console_context.Found],
+    answers: dict[str, bool],
+    heading: str,
+    states: Sequence[str] = (),
+) -> None:
+    """Ask whether to use each of ``items``, and keep the answers with those in ``answers``.
+
+    Each answer given is kept even when a later question is interrupted.
+    """
+    width = max(len(item.location.tool) for item in items)
+    rows = [
+        _source_row(item, state, width)
+        for item, state in zip(items, states or [""] * len(items), strict=True)
+    ]
+    print(heading)
+    for row in rows:
+        print(f"  {row}")
+    note = (
+        "JAZ reads what you choose where it is, each time a conversation starts, so an "
+        "edit you make for another agent reaches JAZ too. /import asks again."
+    )
+    columns = min(shutil.get_terminal_size().columns - 1, 88)
+    print(f"\n{textwrap.fill(note, columns)}\n")
+    # Executive call (user, 2026-11-27): "Use all of them" stays first, so Enter takes it, over
+    # "Choose one by one" or "Use none of them" first, and over putting another first only
+    # when a project's location is listed. It is the fastest way through for a user bringing
+    # over their own setup; a user who presses Enter in a fresh clone approves its files too.
+    choice = _pick(
+        "Use them in JAZ?",
+        ["Use all of them", "Choose one by one", "Use none of them"],
+    )
+    decided: dict[str, bool] = {}
+    try:
+        for item, row in zip(items, rows, strict=True):
+            use = choice == 0
+            if choice == 1:
+                use = _pick(row, ["Use it", "Don't use it"]) == 0
+            decided[_console_context.key(item.location)] = use
+    finally:
+        if decided:
+            answers.update(decided)
+            _console_context.write_answers(answers)
+
+
+def _offer_sources() -> None:
+    """At the start of an interactive session, ask about the instructions, skills and
+    commands found for other coding agents that the user has not been asked about."""
+    try:
+        answers = _console_context.read_answers()
+        new = _console_context.unanswered(_console_context.find(), answers)
+        if not new:
+            return
+        _ask_about_sources(
+            new,
+            answers,
+            "Found instructions, skills and commands you keep for other coding agents:",
+        )
+        used = sum(answers[_console_context.key(item.location)] for item in new)
+        _confirm(f"Using {used} of the {len(new)} found. /import changes this.")
+    except (KeyboardInterrupt, EOFError):
+        print("\nSkipped: JAZ asks about them again next session, or run /import.")
+    except OSError as exc:
+        _report(f"jaz: could not keep your answers: {exc}")
+    print()
+
+
+def _import(session: _Session | None, argument: str | None) -> None:
+    """``/import``: ask again which instructions, skills and commands of other coding agents
+    to use, every location found included."""
+    if argument is not None:
+        raise _CommandError(
+            "/import takes no argument — it asks which of the instructions, skills and "
+            "commands you keep for other coding agents to use."
+        )
+    found = [item for item in _console_context.find() if not item.location.native]
+    if not found:
+        _confirm(
+            "Found no instructions, skills or commands of other coding agents here or "
+            "under ~. JAZ's own are ~/.jaz/AGENTS.md and ~/.jaz/skills, used without asking."
+        )
+        return
+    _require_terminal(
+        "/import", f"say what to use in {_console_context.sources_path()}"
+    )
+    answers = _console_context.read_answers()
+
+    def state(item: _console_context.Found) -> str:
+        answer = answers.get(_console_context.key(item.location))
+        return "new" if answer is None else "in use" if answer else "not used"
+
+    states = [state(item) for item in found]
+    try:
+        _ask_about_sources(
+            found,
+            answers,
+            "The instructions, skills and commands you keep for other coding agents:",
+            states,
+        )
+    except OSError as exc:
+        raise _CommandError(f"/import: could not keep your answers: {exc}") from exc
+    finally:
+        if session is not None:
+            # Read now, so a skill said yes to is a slash command at once, and given to the
+            # agent with the next prompt.
+            session.reload_context()
+            session.context_changed = True
+    used = sum(
+        answers.get(_console_context.key(item.location), False) for item in found
+    )
+    _confirm(
+        f"Using {used} of the {len(found)} found. The agent is given them with your next "
+        "prompt."
+    )
+
+
+_COMMANDS: dict[str, Any] = {
+    "login": _login_command,
+    "logout": _logout,
+    "model": _model,
+    "steps": _steps,
+    "copy": _copy,
+    "exit": _exit,
+}
+
+#: The commands that act on the console's session, which they are handed first.
+_SESSION_COMMANDS: dict[str, Any] = {"clear": _clear, "import": _import}
+
+#: What each slash command does, in the few words a suggestion has room for.
+_COMMAND_HELP: dict[str, str] = {
+    "login": "store an API key for a provider",
+    "logout": "remove a provider's stored key",
+    "model": "switch the session's model",
+    "import": "use instructions and skills of other coding agents",
+    "steps": "show the last turn's steps again",
+    "copy": "copy the last answer, or the last turn's steps",
+    "clear": "start a new conversation, keeping the variables",
+    "exit": "end the session",
+}
+
+
+def _command_suggestions(
+    text: str, extra: Mapping[str, str] | None = None
+) -> list[tuple[str, str]]:
+    """What may follow in the command line ``text`` (the line after its ``/``): each a word
+    with what it is, for the command's name while that is being typed and then for its one
+    argument. ``extra`` adds names to the console's own, each with what it is: the user's
+    skills and commands."""
+    name, space, argument = text.partition(" ")
+    if not space:
+        # The console's own first, and a name of the user's that is one of them is its.
+        names = _COMMAND_HELP | {
+            k: v for k, v in (extra or {}).items() if k not in _COMMAND_HELP
+        }
+        return [
+            (command, about)
+            for command, about in names.items()
+            if command.startswith(name.lower())
+        ]
+    words: Iterable[tuple[str, str]]
+    if name.lower() in ("login", "logout"):
+        words = (
+            ("copilot" if provider == _COPILOT_CHOICE else provider, "provider")
+            for provider in _PROVIDER_MENU
+        )
+    elif name.lower() == "model":
+        # Spelled as `_model_options` spells them, since an id with no prefix is one on
+        # the session's backend (`_split_model_choice`). Every provider's, with or
+        # without a key: `/model` says what to do about a missing one.
+        session = _console_llm_tag(_authored_settings().get("llm"))
+        words = (
+            (model if session == "litellm" else f"litellm:{model}", provider)
+            for provider, models in _MODEL_MENU.items()
+            for model in models
+        )
+    elif name.lower() == "copy":
+        words = (
+            ("code", "the last turn's code"),
+            ("steps", "its code and output"),
+        )
+    else:
+        words = ()
+    typed = argument.strip().lower()
+    return [(word, about) for word, about in words if typed in word]
+
+
+def _run_command(text: str, session: _Session | None = None) -> None:
+    """Run one ``/command args`` line — ``/login [provider]``, ``/logout [provider]``,
+    ``/model [id]``, ``/steps``, ``/copy [N]``, ``/clear`` or ``/exit``. Backs the ``/``
+    sigil. ``session`` is the console's, which ``/clear`` acts on.
+
+    Raises:
+        _CommandError: the command is unknown or could not do what was asked; the console
+            prints its message instead of a traceback.
+    """
+    name, *rest = text.split(maxsplit=1) or [""]
+    argument = rest[0].strip() if rest else None
+    if (acts := _SESSION_COMMANDS.get(name.lower())) is not None:
+        acts(session, argument)
+        return
+    handler = _COMMANDS.get(name.lower())
+    if handler is None:
+        raise _CommandError(
+            f"/{name}: unknown command — the console has {_COMMAND_LIST}, and a skill "
+            f"or command of yours runs as /name once /import uses it."
+        )
+    handler(argument)
+
+
+def _first_run_setup() -> None:
+    """The first-run setup: ``/login``, then the model menu."""
+    try:
+        _login_command(None)
+    except _CommandError as exc:
+        _report(exc)
 
 
 def build_namespace() -> dict[str, Any]:
-    """The console namespace: a real REPL with ``jaz``/``invoke``/``jprint`` pre-wired.
+    """The console namespace: a fresh module-like namespace with nothing pre-imported.
 
-    **Public API — compose, don't rebuild.** The sugar rewrites to source that references
-    *four* names: ``jprint`` (``?expr``), ``ReturnType`` (a typed ``x: T <- ...`` lowers to
-    ``__jaz_chat__(ReturnType(T), task=...)`` — see :func:`_prompt_source`),
-    ``__jaz_chat__`` (the prompt sigils — see :func:`_bind_chat`), and
-    ``__jaz_settings__`` (a ``% request`` lowers to ``__jaz_settings__(..., globals())`` —
-    see :func:`_settings_source`). A consumer that wants the console with extra bindings
-    (e.g. layering tracing hooks) must keep all four or the sugar breaks at runtime —
-    ``?x`` raises ``NameError`` without ``jprint``, a typed capture raises ``NameError``
-    without ``ReturnType``, a prompt without ``__jaz_chat__``, and ``% ...`` without
-    ``__jaz_settings__``. ``jaz`` and ``invoke`` belong to the same contract even though no
-    rewrite references them: the banner advertises them and helper-proposed snippets assume
-    them. This function is
-    public precisely so such consumers write ``build_namespace() | {my overrides}`` instead
-    of hand-rebuilding the dict and silently dropping a key (which is exactly the bug the
-    tracing example hit). Exposing it keeps the contract in one place rather than duplicated
-    across callers that will drift.
-
-    ``__name__`` is bound to ``"__console__"`` and belongs to that contract too — and is the
-    one entry whose loss is *silent*. A class defined at the prompt reads its ``__module__``
-    from this namespace; without ``__name__`` it claims ``"builtins"``, and a class claiming
-    ``builtins`` is never added as an input by :class:`~jaz.hooks.ReturnType`, so
-    ``a: Apology <- ...`` fails with a ``NameError`` the agent cannot act on rather than an
-    error naming the missing key.
-
-    ``__jaz_main_history__``/``__jaz_helper_history__`` are the session's conversation
-    memory (fresh per call, so each namespace is its own session). ``%`` reads both from
-    the live namespace; the prompt sigils hold the main history via the ``__jaz_chat__``
-    closure, so rebinding these names only degrades ``%`` to history-less replies.
-
-    ``set_credential``, ``switch_model`` and ``setup_llm`` are also bound, so providers,
-    keys and the session's model can be managed from inside the session — directly, or via
-    snippets the ``%`` helper proposes (its reference teaches these three names).
-
-    No hooks are placed in the namespace by default (req 5 — no external-service deps out
-    of the box). The tracing example layers hooks on top via ``examples/interactive_repl.py``.
+    ``__name__`` is ``"__console__"``. That is what a class defined at the prompt reads its
+    ``__module__`` from; without it the class claims ``"builtins"``, and a class claiming
+    ``builtins`` is never bound by :class:`~jaz.hooks.ReturnType`, so
+    ``a: Apology <- ...`` fails with a ``NameError`` the agent cannot act on. A consumer
+    adding its own bindings writes ``build_namespace() | {...}`` to keep it.
     """
-    main_history = ConversationHistory()
-    helper_history = HelperHistory()
     return {
         # The namespace `exec` runs console lines in, so this is what a class defined at the
         # prompt reads its `__module__` from. Without it `__module__` falls back to
-        # "builtins", which is not merely cosmetic: `ReturnType` never adds classes claiming
-        # the `builtins` module as inputs (they are already reachable in the REPL and
+        # "builtins", which is not merely cosmetic: `ReturnType` never binds classes claiming
+        # the `builtins` module (they are already reachable in the REPL and
         # rebinding `str`/`list` would shadow the real one), so a session-local class was
         # silently left out and `a: Apology <- ...` still NameError'd — #1311's own repro.
         # "__console__" is the value `code.InteractiveConsole` uses when it builds its own
         # namespace; we pass `locals=` explicitly, which is what bypassed it.
         "__name__": "__console__",
-        "jaz": jaz,
-        "invoke": jaz.invoke,
-        "jprint": jprint,
-        "ReturnType": ReturnType,
-        # Dunder-ish name on purpose: it is rewrite plumbing (like `_`/`__builtins__`),
-        # not a name users are meant to call; the user-facing spelling is the `%` sigil.
-        "__jaz_settings__": jaz_settings,
-        # Same dunder-ish reasoning: the user-facing spelling is `>` / `<-`.
-        "__jaz_chat__": _bind_chat(main_history),
-        "__jaz_main_history__": main_history,
-        "__jaz_helper_history__": helper_history,
-        # Bound under a plain name (no sigil) deliberately. Storing a key is a rare,
-        # one-per-machine setup step, not a per-turn action, so it does not earn one of the
-        # few legal-Python-shadowing characters the sugar can claim — and unlike the sigils
-        # it needs no rewrite, being an ordinary call the user can also make from a script.
-        # Unlike the four names above it is a convenience rather than a sugar dependency:
-        # dropping it breaks nothing the console rewrites.
-        "set_credential": set_credential,
-        # Same plain-name reasoning. These two are what the `%` helper's snippets name for
-        # provider/model management (see _SETTINGS_ADDENDUM), so dropping them from a
-        # composed namespace degrades those snippets to NameErrors — a convenience-tier
-        # break, like losing set_credential, not a sugar break.
-        "switch_model": switch_model,
-        "setup_llm": setup_llm,
+        # Executive call (user, 2026-10-30): nothing else. `jaz`, `invoke`, `jprint` and
+        # `ReturnType` were pre-imported; `%`, `<-` and `?` cover what they were for, and a
+        # user who wants one writes `import jaz`, as in any Python session.
     }
 
 
@@ -3432,8 +4959,8 @@ def _apply_user_settings() -> str | None:
     the returned message (which names the file and the fix) and exits non-zero — you repair the
     file in a text editor.
     """
-    # TODO(#1070): a console helper-agent that can repair a broken settings file in-session, so the
-    # user is not sent to a text editor.
+    # TODO(#1070): on an interactive start, offer to fix the file with the agent, exit, or start on
+    # defaults, so the user is not sent to a text editor.
     # `load_user_settings` raises (path + recovery hint) on unreadable/invalid-JSON/non-object and
     # on a blocked key (llm.base_url/api_key); `build_config`/`configure` raise on a value the
     # schema rejects. Both become a returned message rather than a traceback — a broken settings
@@ -3484,7 +5011,7 @@ def _apply_config(args: argparse.Namespace) -> None:
     #
     # The two flags are applied in ONE build because the llm group is replaced wholesale: a
     # `--backend copilot --model gpt-5-mini` that built the backend and the model separately
-    # would leave the second build overwriting the first. Like switch_model, `--model` alone
+    # would leave the second build overwriting the first. `--model` alone
     # keeps the configured backend: a bare Copilot id must not silently become a LiteLLM route.
     # `main` rejects `--backend` without `--model` before this point.
     spec: dict[str, Any] = {
@@ -3542,8 +5069,11 @@ def _build_hooks(args: argparse.Namespace) -> list[object]:
     return hooks
 
 
-def _build_progress(args: argparse.Namespace) -> ConsoleProgress | None:
-    """The live progress hook for this run, or ``None`` when it should be off.
+def _build_progress(
+    args: argparse.Namespace, fullscreen: FullscreenUI | None = None
+) -> ConsoleProgress | None:
+    """The live progress hook for this run, or ``None`` when it should be off: the one
+    ``fullscreen`` draws in its own view, when the session is full-screen.
 
     Off when ``--no-progress`` is passed or stdout is not a tty (piped/redirected runs get
     clean output with no ANSI/thread overhead). A separate factory (rather than inline in
@@ -3556,74 +5086,88 @@ def _build_progress(args: argparse.Namespace) -> ConsoleProgress | None:
     stdout_is_tty = bool(isatty()) if callable(isatty) else False
     if args.no_progress or not stdout_is_tty:
         return None
-    return ConsoleProgress()
+    if fullscreen is not None:
+        return fullscreen.progress()
+    # Only the interactive session contracts a finished turn's steps: it is where `/steps` can
+    # be typed to get them back (the same routing as the end of `main`).
+    interactive = args.command is None and args.file is None and sys.stdin.isatty()
+    return ConsoleProgress(contract=interactive)
 
 
-def _run_source(source: str, namespace: dict[str, Any]) -> int:
-    """Compile+exec a single rewritten line in ``single`` mode and return an exit status.
+def _wants_fullscreen(args: argparse.Namespace) -> bool:
+    """Whether this run is an interactive session in the full-screen view
+    (:mod:`jaz._console_fullscreen`): one at a terminal, without ``--plain`` or
+    ``--no-progress``."""
+    # The default at the user's request (2026-11-21: "we should probably make fullscreen the
+    # default"), where it had been behind a flag while its gaps are open (#1898, #1899,
+    # #1900). Implementation choices, not decided by the user: `--plain` is the way out
+    # (TODO(#1903): one that is saved);
+    # `--no-progress` means the plain console too, because the view's step display is also
+    # what takes an agent's question out of the view to where it can be answered
+    # (`_TranscriptProgress.note_output`), and without it the question waited on a keyboard
+    # the view was reading; and so do Windows, where the view has not been run, and a
+    # terminal that says it cannot place the cursor (`_dumb_terminal`).
+    return (
+        args.command is None
+        and args.file is None
+        and not args.plain
+        and not args.no_progress
+        and sys.stdin.isatty()
+        and _is_terminal(sys.stdout)
+        and sys.platform != "win32"
+        and not _dumb_terminal()
+    )
 
-    ``single`` mode routes a bare ``invoke(t"...")`` expression through ``sys.displayhook``,
-    so the result is printed and ``_`` is bound exactly as in the interactive console.
-    Returns 0 on success, 1 if execution raised.
-    """
-    # filename="<string>" to match `python -c` (which only ``-c``/one-shot reaches — see
-    # _run_oneshot), so a traceback from a one-shot turn names its source the way a plain
-    # `python -c` would, not with a jaz-internal "<jaz>" (#713 review).
-    try:
-        exec(compile(source, "<string>", "single"), namespace)
-    except SystemExit:
-        raise
-    except KeyboardInterrupt:
-        # Mirror JazConsole.runcode: a Ctrl-C is a user action — stop the spinner first
-        # (no frame interleaves; its line-clear wipes the ^C echo), then one line
-        # instead of the ~50-frame jaz/httpx traceback. Nonzero exit: the turn did not
-        # complete.
-        _finish_progress_turns()
-        print("\nKeyboardInterrupt — turn aborted.", file=sys.stderr)
-        return 1
-    except BaseException as exc:  # noqa: BLE001 - mirror the console: report, don't crash the CLI
-        import traceback
 
-        traceback.print_exc()
-        # Same recovery pointer as JazConsole.runcode: the one-shot path is often the
-        # very first `jaz -c "..."` a new user runs, i.e. exactly where setup is missing.
-        if (hint := _llm_setup_hint(exc)) is not None:
-            print(hint, file=sys.stderr)
-        return 1
-    finally:
-        # Same end-of-turn cleanup as JazConsole.runcode: an exceptionally-ended invoke
-        # fires no hook exit event, so this is what stops an orphaned progress spinner
-        # on the one-shot (`-c`) path.
-        _finish_progress_turns()
-    return 0
+def _is_path_like_command(text: str) -> bool:
+    """Whether a ``/`` line's first word contains another ``/`` (``/etc/hosts``)."""
+    stripped = text.strip()
+    if not stripped.startswith("/"):
+        return False
+    words = stripped[1:].split(maxsplit=1)
+    return bool(words) and "/" in words[0]
 
 
 def _run_oneshot(text: str, namespace: dict[str, Any]) -> int:
     """Run a single turn (``-c PROMPT``) and exit.
 
-    A sigil line is translated like an interactive line; any other text is treated as a
-    bare prompt (implicit ``>``), since the whole point of one-shot mode is to ask one
+    A sigil line runs like an interactive line; any other text is treated as a
+    bare prompt (implicit ``%``), since the whole point of one-shot mode is to ask one
     thing. ``{...}`` has no live session to bind from, so it resolves against the fresh
     namespace -> undefined-name error (interpolation is effectively disabled here).
 
     Only ``-c`` uses this path. Piped stdin is *script* input and goes through
     :func:`_run_script_source` (line-by-line, non-sigil lines run as Python), so a bare
     piped line is not treated as a prompt — see that function and :func:`main`.
+
+    A ``/`` line whose first word contains another ``/`` is a path, not a command, so
+    ``jaz -c "/etc/hosts: what is in this file?"`` is a prompt.
     """
-    if _is_sugar(text):
-        parsed = _parse_sigil(text)
-        assert parsed is not None  # _is_sugar guarantees a classification
-        # A lone `?`/`>` has an empty body: `?` would lower to `jprint()` (TypeError) and `>`
-        # to `invoke(t"", ...)` (an empty prompt sent to the agent). There is no block form in
-        # one-shot mode, so print a hint and no-op instead. Nonzero exit signals "no turn ran".
-        if not parsed[3]:
-            print(_empty_body_hint(parsed[0]), file=sys.stderr)
-            return 1
-        source = _translate_line(text)
-        assert source is not None  # _is_sugar guarantees a translation
+    # Executive call (user, 2026-10-30): a first word containing `/` makes the line a prompt,
+    # the rule Codex uses (`name.contains('/')`,
+    # https://github.com/openai/codex/blob/rust-v0.99.0/codex-rs/tui/src/bottom_pane/chat_composer.rs#L2028)
+    # and Claude Code applies through its command-name pattern (observed: the name regex
+    # `^[a-zA-Z0-9_][a-zA-Z0-9:_-]*$` in the strings of the installed 2.1.309 binary). Any other
+    # `/word` stays a command, chosen over treating only known commands as commands (Claude Code's
+    # `-p` sends an unknown one to the model, observed in the same binary), so a typo like
+    # `/modle x` errors rather than spending an LLM call. A session's text mode reads a line
+    # by the same rule (`_parse_sigil`); in its Python mode and in a script a bare line is
+    # Python, so a path is never a prompt there.
+    # filename="<string>" to match `python -c`, so a traceback from a one-shot turn names its
+    # source the way a plain `python -c` would (#713 review).
+    console = JazConsole(locals=namespace, filename="<string>")
+    parsed = None if _is_path_like_command(text) else _parse_sigil(text)
+    if parsed is None:
+        console._run_prompt(text.strip(), None, None)
     else:
-        source = _prompt_source(text.strip(), None, None)
-    return _run_source(source, namespace)
+        kind, target, rtype, body = parsed
+        # A lone `?`/`/`/`%` has an empty body, and there is no block form in one-shot mode,
+        # so print a hint and no-op instead. Nonzero exit signals "no turn ran".
+        if not body:
+            print(_empty_body_hint(kind), file=sys.stderr)
+            return 1
+        console._run_sigil(kind, target, rtype, body)
+    return 1 if console.errored else 0
 
 
 def _run_script_source(
@@ -3666,7 +5210,7 @@ def _run_script_source(
             return (
                 1  # fail fast, like `python file.py`: stop here, don't run later lines
             )
-    # A script with no trailing blank line can leave a `\`-continuation or bare-`>` block
+    # A script with no trailing blank line can leave a `\`-continuation or bare-`%` block
     # buffered; flush it so the final turn runs instead of being silently dropped at EOF.
     # flush() runs one last turn, which can itself error — hence the final `errored` check.
     console.flush()
@@ -3691,51 +5235,53 @@ def _run_file(path: str, namespace: dict[str, Any]) -> int:
     return _run_script_source(contents, namespace, filename=path)
 
 
-def _interactive(namespace: dict[str, Any]) -> int:
-    """Print the banner, wire up readline history/completion, and enter the console."""
-    # The colored ASCII art + typing animation write raw ANSI and force ~1s of `time.sleep`.
-    # Skip both when stdout is not a terminal (redirected/piped, or a dumb terminal): there
-    # the escape codes are visible garbage and the sleeps only delay a non-interactive
-    # consumer. The plain-text `banner` below still prints via `interact`.
-    if sys.stdout.isatty():
-        print_colored_ascii()
-        animate_flavor_text(random.choice(FLAVOR_TEXTS))
+def _interactive(
+    namespace: dict[str, Any], fullscreen: FullscreenUI | None = None
+) -> int:
+    """Print the banner, wire up readline history/completion, and enter the console:
+    ``fullscreen``'s, when the session is full-screen."""
+    # The header is for a person at a terminal, so it is skipped when stdout is not one. The
+    # plain-text `banner` below still prints via `interact`. The full-screen session draws
+    # the header inside its own view, which would cover one written here.
+    #
+    # Executive call (user, 2026-11-26): the plain console shows the header at rest ("skip
+    # the animation in plain mode"), over turning the terminal's echo off while it plays,
+    # letting any key skip it, and animating it anyway. Drawn in place, frame over frame, the
+    # header is shifted by any key the terminal echoes meanwhile: Enter moves the cursor down
+    # a row, and every later frame lands a row low (observed in pyte 0.8.2 on a pty).
+    if sys.stdout.isatty() and fullscreen is None:
+        # Every landing ends on the same header, so the one named here makes no difference.
+        # One column is left free, as `_banner` leaves one.
+        header = _console_header.frame(
+            _console_header.LANDINGS[0],
+            random.choice(FLAVOR_TEXTS),
+            math.inf,
+            columns=shutil.get_terminal_size().columns - 1,
+            styled=_styled(sys.stdout),
+        )
+        print(header)
 
-    # First-run setup: an interactive session with no usable LLM gets the wizard before
+    # First-run setup: an interactive session with no usable LLM runs /login then /model before
     # the banner — every sigil the banner advertises is an LLM call, so advertising them
     # over a session that can only raise AuthenticationError would be a lie. Placed after
-    # the art (the wizard is part of the branded first-run screen, not a pre-flight
-    # error) and gated on stdin being a tty: main() only routes tty stdin here, but tests
-    # (and embedders) call _interactive directly under a non-tty stdin, where the wizard
-    # could not prompt. A skipped/declined wizard continues into the console — setup_llm
-    # already printed how to resume, and a user who wants a Python-only session may have
-    # one.
+    # the art (setup is part of the branded first-run screen, not a pre-flight error) and
+    # gated on stdin being a tty: main() only routes tty stdin here, but tests (and embedders)
+    # call _interactive directly under a non-tty stdin, where nothing could prompt. A
+    # cancelled setup continues into the console — a user who wants a Python-only session may
+    # have one.
     if sys.stdin.isatty() and _llm_setup_gap():
         print(
-            "No LLM is set up yet (no model is configured) — let's fix that first. Ctrl-C skips.\n"
+            "No LLM is set up yet — let's fix that first with /login, then /model. "
+            "Ctrl-C skips.\n"
         )
-        setup_llm()
+        _first_run_setup()
         print()
 
-    # The banner names ONE setup entry point (executive call, user, 2026-08-19): the
-    # earlier revision also advertised set_credential/switch_model, but three spellings of
-    # "manage my LLM" is a harder first screen than one, and the conversational path for
-    # switching models is the `%` helper (which proposes those functions itself — they
-    # stay bound in the namespace, just not marketed here).
-    banner = (
-        "Interactive jaz console — a real Python REPL with conversational sugar.\n"
-        "\n"
-        "  > summarize {doc}            ask the agent (binds `doc` as input)\n"
-        "  n: int <- how many words?    capture a typed result\n"
-        "  ?doc                         show what the agent sees for `doc`\n"
-        "  % why did that time out?     ask the jaz helper — questions are answered,\n"
-        "  % switch to gpt-5            changes are confirmed before running\n"
-        "  <any Python>                 runs as normal Python\n"
-        "\n"
-        "  setup_llm()                  guided LLM setup (providers, keys, models)\n"
-        "\n"
-        "jaz, invoke and jprint are pre-imported. Type exit() or Ctrl-D to quit."
-    )
+    # Asked here, with the setup and before the view, so the menu is drawn on the ordinary
+    # screen as /login's is. Only at a terminal: a script or a one-shot uses what was said
+    # yes to before, and nothing new.
+    if sys.stdin.isatty():
+        _offer_sources()
 
     # readline may be unavailable (e.g. on some Windows setups); the console still works.
     # OSError joins it now that the history file lives in a directory we have to create:
@@ -3759,8 +5305,99 @@ def _interactive(namespace: dict[str, Any]) -> int:
     except OSError:
         pass
 
-    JazConsole(locals=namespace).interact(banner=banner, exitmsg="Goodbye!")
+    if fullscreen is not None:
+        return fullscreen.run(namespace)
+    banner = _banner(shutil.get_terminal_size().columns, styled=_styled(sys.stdout))
+    JazConsole(locals=namespace, mode="text").interact(
+        banner=banner, exitmsg="Goodbye!"
+    )
     return 0
+
+
+# What the banner lists: what to type, and what it does. `None` is a blank line.
+# Model setup is ONE row (executive call, user, 2026-08-19: several spellings of "manage my
+# LLM" make a harder first screen than one).
+#
+# Every prompt row after the first has a `{...}`, and the second says what one does: it
+# shows the agent the variable in the prompt. The agent has the session's variables with
+# or without it, so the row no longer says a variable needs one (implementation choice, not
+# decided by the user). Each row is a line a user could type: a placeholder in angle
+# brackets could be typed with the brackets.
+#
+# Executive call (user, 2026-11-23): no row for /steps, or for the full-screen view's click,
+# scrolling and text selection, which users usually know already and which cluttered the
+# block.
+#
+# Executive call (user, 2026-11-26): the rows that use `{doc}` stay with no row that
+# defines it ("Leave as is"), over a row that assigns `doc` and over a hint under the
+# `NameError` a fresh session gives for them.
+#
+# The first row is a question as a user would type it, with no variable, since what beta
+# testers typed first was one ("why jaz invoke works?", 2026-11-25) and asked that the
+# opening "show a longer example for the chat usecase". The rows are kept short enough to
+# stand beside what they do on a terminal 80 columns wide
+# (`test_the_banner_puts_each_command_beside_what_it_does_where_they_fit`).
+_BANNER_ROWS: tuple[tuple[str, str] | None, ...] = (
+    ("what does jaz.invoke return?", "a line is a prompt for the agent"),
+    ("summarize {doc} in two lines", "{braces} show the agent a variable"),
+    ("n: int <- how long is {doc}?", "capture a typed result"),
+    ("?doc", "show what the agent sees for `doc`"),
+    ("!", "Python mode: a line runs as Python (! returns)"),
+    None,
+    ("/login  /logout  /model", "manage API keys and the model"),
+)
+
+
+def _banner(columns: int, *, styled: bool) -> str:
+    """What an interactive session opens with, laid out for a terminal ``columns`` wide:
+    what to type beside what it does, or above it where they do not fit side by side."""
+    # Implementation choices, not decided by the user, who asked (2026-11-21) that the block
+    # be styled because it was hard to read: wrapped by the terminal at 50 columns, each
+    # description broke mid-word under its command. So above `_ANSWER_MIN_WIDTH` columns
+    # nothing here is left to the terminal to wrap, and what is typed is coloured as it is
+    # when typed, apart from what is said about it.
+    pairs = [row for row in _BANNER_ROWS if row is not None]
+    key_width = max(len(key) for key, _ in pairs)
+    beside = columns > 2 + key_width + 2 + max(len(text) for _, text in pairs)
+    room = max(columns - 1, _ANSWER_MIN_WIDTH)
+
+    def typed(key: str, continues: str | None = None) -> str:
+        # Coloured as the line would be once typed. A row of several commands is several
+        # lines, two spaces apart.
+        if not styled:
+            return key
+        return "  ".join(
+            _painted(_line_spans(part, continues, "text")) for part in key.split("  ")
+        )
+
+    def stacked(key: str) -> list[str]:
+        # A key broken over rows: each row after the first continues what the key is.
+        first, *rest = textwrap.wrap(key, room - 2)
+        kind = _line_kind(key, None, "text")
+        return [typed(first), *(typed(part, kind) for part in rest)]
+
+    title = "Interactive jaz console — ask the agent, with a Python session behind it."
+    lines = [
+        f"{_SGR_BOLD}{line}{_SGR_RESET}" if styled else line
+        for line in textwrap.wrap(title, room)
+    ]
+    lines.append("")
+    for row in _BANNER_ROWS:
+        if row is None:
+            lines.append("")
+        elif beside:
+            key, text = row
+            lines.append(f"  {typed(key)}{' ' * (key_width - len(key))}  {text}")
+        else:
+            key, text = row
+            lines.extend(f"  {part}" for part in stacked(key))
+            lines.extend(
+                textwrap.wrap(
+                    text, room, initial_indent="      ", subsequent_indent="      "
+                )
+            )
+    lines.extend(["", *textwrap.wrap("Type /exit or Ctrl-D to quit.", room)])
+    return "\n".join(lines)
 
 
 def _positive_float(value: str) -> float:
@@ -3794,7 +5431,7 @@ def _build_parser() -> argparse.ArgumentParser:
         "--model",
         help=(
             "Model id, as the backend spells it: a provider-prefixed LiteLLM route for the "
-            "default backend (e.g. openai/gpt-5-mini), or a bare id for the backend named "
+            f"default backend (e.g. {_MODEL_MENU['openai'][0]}), or a bare id for the backend named "
             "by --backend (e.g. --backend copilot --model gpt-5-mini). "
             "Without --backend, keeps the configured backend."
         ),
@@ -3836,6 +5473,15 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Disable the live progress display (spinner + code reveal) during invokes.",
     )
     parser.add_argument(
+        "--plain",
+        action="store_true",
+        help=(
+            "Run the interactive session line by line in the terminal's own scrollback, "
+            "instead of in the full-screen view (which --no-progress, Windows and "
+            "TERM=dumb turn off too)."
+        ),
+    )
+    parser.add_argument(
         "-c",
         dest="command",
         metavar="PROMPT",
@@ -3852,13 +5498,12 @@ _MIN_PYTHON = (3, 14)
 
 def _python_version_error() -> str | None:
     """Return an error message if the interpreter is too old for the console, else ``None``."""
-    # Every *sugar* line — the `> prompt`/`<-`/`?` forms, plus `-c`, which is always a
-    # prompt — is rewritten into `invoke(task=t"...")` *source* and compiled at runtime (see
-    # the module docstring). (Bare lines in a script file or piped stdin are passed through
-    # *unchanged* as Python and never lower to a t-string; but a console whose defining sugar
-    # can't compile isn't the product, so the whole console is gated regardless.) t-strings
-    # (PEP 750) are a Python 3.14 language feature, so on 3.13 and below that generated source
-    # raises SyntaxError deep in the REPL, pointing at code the user never typed. Gating up
+    # Every *sugar* line — the `% prompt`/`<-`/`?` forms, plus `-c`, which is always a
+    # prompt — evaluates its text as a `t"..."` literal (see the module docstring). (Bare lines
+    # in a script file or piped stdin run *unchanged* as Python and never become a t-string;
+    # but a console whose defining sugar can't compile isn't the product, so the whole console
+    # is gated regardless.) t-strings (PEP 750) are a Python 3.14 language feature, so on 3.13
+    # and below every prompt raises a SyntaxError pointing at code the user never typed. Gating up
     # front turns that opaque failure into one clear message.
     # requires-python stays >=3.12 on purpose: the jaz *library* still supports 3.12; only
     # this interactive console needs 3.14, so the floor lives here rather than in the metadata.
@@ -3869,7 +5514,7 @@ def _python_version_error() -> str | None:
     return (
         f"The interactive jaz console requires Python {need}+, but is running under "
         f"Python {have}.\n"
-        f"Its conversational shorthand rewrites input into t-strings (PEP 750), a Python "
+        f"Its conversational shorthand evaluates prompts as t-strings (PEP 750), a Python "
         f"{need} language feature, so on older interpreters every line fails with a cryptic "
         f"SyntaxError.\n"
         f"Relaunch under Python {need}+, e.g. `python{need} -m jaz`."
@@ -3911,7 +5556,24 @@ def main(argv: list[str] | None = None) -> int:
         return 1
 
     _apply_config(args)
+    # Only an interactive session asks the terminal for its colours: asking reads the
+    # terminal, and what was typed ahead of a one-shot or a script is the shell's.
+    if _styled(sys.stdout) and args.command is None and args.file is None:
+        theme.use(theme.detect(sys.stdin, sys.stdout))
     namespace = build_namespace()
+    fullscreen = None
+    if _wants_fullscreen(args):
+        try:
+            from ._console_fullscreen import FullscreenUI
+        except ImportError as exc:
+            # prompt_toolkit is a dependency, so this is a broken install: said, and the
+            # session goes on in the console that needs nothing.
+            print(
+                f"jaz: the full-screen view cannot start ({exc}); using --plain.",
+                file=sys.stderr,
+            )
+        else:
+            fullscreen = FullscreenUI()
 
     # Enter opt-in hooks (none by default) for the whole session/one-shot run.
     with ExitStack() as stack:
@@ -3919,7 +5581,7 @@ def main(argv: list[str] | None = None) -> int:
             stack.enter_context(hook)  # type: ignore[arg-type]
         # Live progress display — default-on UI, entered for every path (interactive, -c,
         # file, piped): the tty gate inside _build_progress is what actually decides.
-        if (progress := _build_progress(args)) is not None:
+        if (progress := _build_progress(args, fullscreen)) is not None:
             stack.enter_context(progress)
 
         if args.command is not None:
@@ -3931,7 +5593,7 @@ def main(argv: list[str] | None = None) -> int:
         # rather than collapsing to a single prompt. An ad-hoc one-liner prompt is `-c`.
         if not sys.stdin.isatty():
             return _run_script_source(sys.stdin.read(), namespace)
-        return _interactive(namespace)
+        return _interactive(namespace, fullscreen)
 
 
 if __name__ == "__main__":

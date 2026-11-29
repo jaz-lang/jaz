@@ -29,9 +29,6 @@ on the *post-transform* result/response, the one the ``*Complete`` transform can
 ``Aborted`` / ``Failed`` arms the abort is folded into the already-unwinding exception via an
 ``ExceptionGroup`` rather than replacing it). ``InvokeExit`` stays observation-only.
 :class:`BlackboardWrite` is valid at every event including every ``Exit``.
-
-**Experimental.** The hook system is an experimental feature; its interfaces may change
-in a future release.
 """
 
 from __future__ import annotations
@@ -642,7 +639,9 @@ class DropFromNamespace(Effect):
     turn assigned. What ``__builtins__`` holds (an allowed builtin such as ``len``, or the
     framework's ``__history__`` and ``invoke``) is not bound unless a variable shadows it, so
     naming it is a missing target, as ``del len`` raises ``NameError``; dropping a shadow
-    removes only the shadow, and the original shows again.
+    removes only the shadow, and the original shows again. Dropping an input ends its protection
+    from reassignment by agent code for the rest of the invoke, so a drop-then-add refresh leaves
+    the name unprotected.
 
     The prompt is untouched, so this is not how an input, ``invoke`` or ``__history__`` is taken
     away: each is described in the prompt, and dropping the binding alone leaves the agent told

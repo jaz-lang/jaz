@@ -3,6 +3,61 @@
 All notable user-facing changes to JAZ. Versions follow the distribution on PyPI
 (`jaz-lang`); the import name is `jaz`.
 
+## 0.2.0b2 — 2026-11-29
+
+### Breaking changes
+
+**Public surface**
+
+- **Agent code can no longer reassign or delete an input or scoped value.** `PythonREPL`
+  refuses a cell that binds or deletes one at module level (assignment, `for`, `def`,
+  `import`, `del`, ...) before running it, and tells the agent to bind a new name; changing an
+  input in place is still allowed. An agent that used to overwrite an input now spends a turn
+  on the refusal. The console's agent is not affected.
+- **`jaz.configure()` and the credentials store refuse a call written directly in agent
+  code** (`PermissionError`). Configure a sub-invoke with `invoke(jaz.ConfigOverride(...),
+  ...)` instead.
+
+**Console**
+
+- **A session is one conversation with one agent, in the session's own Python.** The agent
+  reads and assigns the session's variables and sees the Python you ran since the last
+  prompt; `/clear` starts a new conversation.
+- **An interactive session starts in text mode**; `!` switches to and from Python mode.
+- **In scripts `%` is the prompt sigil** (formerly `>`), and the `%` settings helper is gone.
+- **`set_credential`, `switch_model` and `setup_llm` are removed**: use `/login` (which asks
+  before storing a key), `/logout` and `/model`. Scripts set the API-key environment variable
+  and call `jaz.configure(llm=...)`.
+- **The console namespace starts empty**: `%`, `<-` and `?` replace the pre-imported `jaz`,
+  `invoke`, `jprint` and `ReturnType`, and `import jaz` gets the rest.
+
+### Changed
+
+- **`ReturnType` binds the classes in its type in the REPL and describes them by how to build
+  one** (constructor, docstring, enum members, alternative constructors) in the
+  `<return_type>` block, instead of rendering them as inputs. Under `with ReturnType(...)` the
+  block also says sub-invokes must return the type. `ReturnType(pd.DataFrame)` adds about
+  11,000 characters to the prompt instead of 50,000, and a name the invoke already binds is
+  left alone instead of raising `REPLInputConflictError`.
+- **Inputs render more of what they hold:** member values (`` `LIMIT` = 10 ``), method and
+  property kinds, a package's unimported submodules, and a pydantic model's fields. Longer
+  descriptions mean an input near `max_invoke_input_length` is cut in a different place.
+- **The console runs full-screen at a terminal** (`jaz --plain` for the old view). It uses
+  JAZ's own `~/.jaz/AGENTS.md` and skills, and, once you agree, the instructions, skills and
+  commands you keep for other coding agents. Its agent cannot read the stored credentials, and
+  writes in `~/.jaz` only through `write_jaz_file`, which asks you (rules within one process,
+  not an OS boundary).
+  `prompt_toolkit` is a new dependency.
+- **The hook system is no longer marked experimental.**
+
+### Fixed
+
+- **Inputs** with unusual members (an unreadable `__signature__`, a member lying about its
+  class, some descriptors) render instead of failing the invoke or running user code.
+- **Execution timeouts** no longer leave a stale deadline that killed the next exec.
+- **`LiteLLM`** finds a stored key for the routed provider, and its authentication errors say
+  where the rejected key came from.
+
 ## 0.2.0b1 — 2026-10-21
 
 ### Breaking changes

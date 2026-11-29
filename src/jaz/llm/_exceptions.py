@@ -107,6 +107,10 @@ _NOT_FOUND_CODES = frozenset({"model_not_found"})
 # console reads it back to point the user at the address rather than the model id.
 REDIRECT_LOOP_HINT = "The server kept redirecting; check api_base."
 
+# The words every pointer `LiteLLM` appends to a credential failure names the console by
+# (`_credential_hint`); the console reads them back so it adds no hint of its own beside one.
+CONSOLE_POINTER = "the jaz console"
+
 
 def _class_for_code(code: object) -> type[LLMError] | None:
     """JAZ's class for a structured error code that names a cause, or ``None``."""
