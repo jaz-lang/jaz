@@ -16,6 +16,7 @@ from typing import Any, Final, Literal, override
 from jaz._agent_code import REPL_FILENAME_PREFIX, is_agent_code
 from jaz._component import repr_call
 from jaz._string_utils import summarize_exception
+from jaz._subinvoke import subinvoke_bindings
 from jaz._template_loader import _jinja_env
 from jaz.exceptions import (
     FatalError,
@@ -828,6 +829,9 @@ class PythonREPLState:
             every input ``initialize`` bound. ``PythonREPL.drop_from_namespace`` removes
             each name it drops, for the rest of the invoke; the name is then an ordinary variable,
             including when a hook binds it again.
+        is_async: Whether the invoke runs under :func:`jaz.ainvoke`, directly or as a
+            sub-invoke of one, so that its REPL binds ``ainvoke`` and ``gather`` rather than
+            ``invoke``.
     """
 
     # Public API (EXECUTIVE CALL, user, 2026-09-14): `initialize()` hands one to a caller and
@@ -888,6 +892,10 @@ class PythonREPLState:
     # a hook's re-added value, against jaz's own treatment of `AddToNamespace` bindings). So a
     # dynamic write does not release the name: later static `x = ...` code is still refused.
     guarded_inputs: set[str] = field(default_factory=set, repr=False)
+    # Read by `drop_from_namespace`'s error, to name the effect that withholds the sub-invoke
+    # tool only for the tool this run binds (see `_withhold_advice_for`). Recorded rather than
+    # read off `__builtins__`, which holds no sub-invoke tool once `DisableRecursion` withheld it.
+    is_async: bool = False
 
 
 def _held_modules(state: PythonREPLState) -> dict[str, ModuleType]:
@@ -960,14 +968,39 @@ def _sandbox(state: PythonREPLState) -> dict[str, object]:
 
 
 # How to withhold each name the framework puts in `__builtins__`, for a drop that names one.
-_WITHHOLD_WITH = {"invoke": "DisableRecursion", "__history__": "WithholdREPLHistory"}
+_WITHHOLD_WITH = {
+    "invoke": "DisableRecursion",
+    "ainvoke": "DisableRecursion",
+    "__history__": "WithholdREPLHistory",
+}
+# The withhold advice is given only for a name this run's framework binds: `invoke` under
+# `jaz.invoke`, `ainvoke` under `jaz.ainvoke`, and `__history__` on both. The error cannot tell
+# the framework's name from a host input of the same name, so for a host that meant to pass
+# `jaz.invoke(..., ainvoke=...)` and forgot, advice to emit `DisableRecursion` (which withholds
+# `invoke` in that run) points at the wrong effect, and nothing about entry points helps either;
+# the generic advice ("drop it only when it is present") is right for that host. Removing the
+# note that named the entry point binding the name, rather than rewording it to "the framework
+# binds...", was the user's call (2026-12-01), as was limiting the advice to this run's names.
 
 
-def _missing_note(missing: list[str], builtins: Mapping[str, object]) -> str:
+def _withhold_advice_for(name: str, *, is_async: bool) -> str | None:
+    """The effect that withholds ``name`` in a run on this path, if the framework binds it."""
+    if name == ("invoke" if is_async else "ainvoke"):
+        return None
+    return _WITHHOLD_WITH.get(name)
+
+
+def _missing_note(
+    missing: list[str], builtins: Mapping[str, object], *, is_async: bool
+) -> str:
     """What a missing-target error adds about names ``__builtins__`` holds or the framework
     withholds by effect."""
     provided = [name for name in missing if name in builtins]
-    withheld = [name for name in missing if name in _WITHHOLD_WITH]
+    withheld = {
+        name: effect
+        for name in missing
+        if (effect := _withhold_advice_for(name, is_async=is_async)) is not None
+    }
     note = ""
     if provided:
         note += (
@@ -981,8 +1014,8 @@ def _missing_note(missing: list[str], builtins: Mapping[str, object]) -> str:
         note += (
             " "
             + "; ".join(
-                f"to withhold {name!r}, emit {_WITHHOLD_WITH[name]} at InvokeEnter"
-                for name in withheld
+                f"to withhold {name!r}, emit {effect} at InvokeEnter"
+                for name, effect in withheld.items()
             ).replace("to", "To", 1)
             + ", not a drop."
         )
@@ -1474,6 +1507,8 @@ class PythonREPL(BaseREPL[PythonREPLState]):
         subinvoke: Callable[..., object] | None,
         session_id: str = "",
         repl_history_withheld: bool = False,
+        *,
+        is_async: bool = False,
     ) -> PythonREPLState:
         """Build one invoke's ``PythonREPLState``; the REPL stays a reusable config template.
 
@@ -1485,10 +1520,12 @@ class PythonREPL(BaseREPL[PythonREPLState]):
 
         Arguments:
             inputs: The invoke's inputs, bound under their own names.
-            subinvoke: The recursive sub-invoke primitive to bind as ``invoke``, or None.
+            subinvoke: The recursive sub-invoke primitive to bind as ``invoke``, or None. A
+                coroutine function (the async path) binds as ``ainvoke``.
             session_id: Unique session identifier for linecache filenames.
             repl_history_withheld: True to bind no ``__history__`` (the invoke withholds it); the
                 state's ``repl_history`` is then ``None`` and nothing is recorded.
+            is_async: True under :func:`jaz.ainvoke`, to bind ``gather``.
 
         Raises:
             KeyEditDeniedError: An input is named ``__builtins__``, which holds the sandbox.
@@ -1583,8 +1620,10 @@ class PythonREPL(BaseREPL[PythonREPLState]):
         # a drop removes only such a shadow: the primitive is not a key of the agent's
         # `globals()` (see `get_namespace`), and `DisableRecursion` is what withholds it. Which
         # names a host may pass stays the host's call.
-        if subinvoke is not None:
-            allowed_builtins["invoke"] = subinvoke
+        # On the async path the primitive is `ainvoke`, and `gather` is bound whether or not it
+        # is (see `jaz._subinvoke.subinvoke_bindings`); both shadow as `invoke` does, and only
+        # `ainvoke` is withheld with recursion.
+        allowed_builtins.update(subinvoke_bindings(subinvoke, is_async=is_async))
 
         exec_globals: dict[str, object] = {"__builtins__": allowed_builtins}
         # Always bind the inputs as REPL variables (#568); a hook that withholds them drops them.
@@ -1612,6 +1651,7 @@ class PythonREPL(BaseREPL[PythonREPLState]):
             sandbox_builtins=allowed_builtins,
             repl_history=repl_history,
             guarded_inputs=set(inputs),
+            is_async=is_async,
         )
 
     @override
@@ -1806,7 +1846,7 @@ class PythonREPL(BaseREPL[PythonREPLState]):
                 f"DropFromNamespace target(s) {missing!r} are not bound in the REPL namespace; "
                 "dropping an absent name is a hook bug (drop it only when it is present, "
                 "e.g. once on the first REPLExecEnter)."
-                + _missing_note(missing, builtins)
+                + _missing_note(missing, builtins, is_async=state.is_async)
             )
         # Only the globals: a shadow goes, and whatever `__builtins__` holds under it shows again.
         # A dropped input stops being guarded (see `PythonREPLState.guarded_inputs`).

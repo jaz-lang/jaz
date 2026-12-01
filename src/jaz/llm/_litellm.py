@@ -127,6 +127,8 @@ _KNOWN_REQUEST_PARAMS = frozenset(
         "user",
         "safety_identifier",
         "prompt_cache_key",
+        "cache_control",
+        "cache_control_injection_points",
         "metadata",
         "store",
         "modalities",
@@ -225,7 +227,7 @@ def _routed_provider(litellm: Any, params: Mapping[str, Any]) -> str:
 
 
 def _provider_or_none(litellm: Any, params: Mapping[str, Any]) -> str | None:
-    """`_routed_provider` for an error's credential hint, or ``None`` when it cannot be routed."""
+    """`_routed_provider`, or ``None`` when the call cannot be routed."""
     model = params.get("model")
     if not isinstance(model, str) or not model:
         return None
@@ -233,6 +235,71 @@ def _provider_or_none(litellm: Any, params: Mapping[str, Any]) -> str | None:
         return _routed_provider(litellm, params) or None
     except Exception:
         return None
+
+
+_EPHEMERAL = {"type": "ephemeral"}
+
+
+def _carries_breakpoint(messages: list[Any]) -> bool:
+    """Whether any message, or any content block of one, already sets ``cache_control``."""
+    for message in messages:
+        if not isinstance(message, Mapping):
+            continue
+        if "cache_control" in message:
+            return True
+        content = message.get("content")
+        if isinstance(content, list) and any(
+            isinstance(block, Mapping) and "cache_control" in block for block in content
+        ):
+            return True
+    return False
+
+
+def _with_breakpoint_on_last_assistant(messages: list[Any]) -> list[Any]:
+    """``messages`` with a cache breakpoint on the last text block of the last assistant message
+    before the final message, when it has one; the caller's list and messages are left
+    untouched."""
+    index = next(
+        (
+            i
+            for i in range(len(messages) - 2, -1, -1)
+            if isinstance(messages[i], Mapping)
+            and messages[i].get("role") == "assistant"
+        ),
+        None,
+    )
+    if index is None:
+        return messages
+    message = dict(messages[index])
+    content = message.get("content")
+    if isinstance(content, str) and content:
+        message["content"] = [
+            {"type": "text", "text": content, "cache_control": dict(_EPHEMERAL)}
+        ]
+    elif isinstance(content, list):
+        # The last text block, not the last block: Anthropic refuses `cache_control` on a
+        # thinking block ("Thinking blocks cannot be explicitly marked with `cache_control`",
+        # https://platform.claude.com/docs/en/build-with-claude/prompt-caching#caching-with-thinking-blocks).
+        last_text = next(
+            (
+                i
+                for i in range(len(content) - 1, -1, -1)
+                if isinstance(content[i], Mapping)
+                and content[i].get("type") == "text"
+                and content[i].get("text")
+            ),
+            None,
+        )
+        if last_text is None:
+            return messages
+        message["content"] = [
+            *content[:last_text],
+            {**content[last_text], "cache_control": dict(_EPHEMERAL)},
+            *content[last_text + 1 :],
+        ]
+    else:
+        return messages
+    return [*messages[:index], message, *messages[index + 1 :]]
 
 
 def _environment_supplies_key(litellm: Any, model: str, provider: str) -> bool:
@@ -1907,6 +1974,13 @@ class LiteLLM(BaseLLM):
 
         LiteLLM(model="azure/my-deployment", base_model="azure/gpt-4o")
 
+    On models LiteLLM routes to Anthropic (``anthropic/…``, or a bare ``claude-…`` id), prompt
+    caching is on by default: each call asks Anthropic to cache the conversation so far, so the
+    next call reads it at the cache price instead of the full input price. A call that places
+    its own breakpoints gets no default: one passing ``cache_control`` or LiteLLM's
+    ``cache_control_injection_points``, or whose messages already carry ``cache_control``.
+    ``cache_control=None`` turns caching off.
+
     On OpenRouter, the cost is the amount OpenRouter reports charging, when it reports one, plus
     the provider's charge to your own key when you bring one.
 
@@ -1929,6 +2003,11 @@ class LiteLLM(BaseLLM):
         * A response that carries no token usage (an OpenAI-compatible server that omits
           ``usage``, which LiteLLM fills in as zeros) reports its token counts and ``cost_usd``
           as ``None``. So does one reporting zero prompt tokens, which no real call has.
+        * Claude on ``bedrock/`` or ``vertex_ai/`` gets no default caching; ask for it yourself,
+          for example with ``cache_control_injection_points``.
+        * A conversation shorter than the model's minimum cacheable length (512 to 4096 tokens,
+          depending on the model) is not cached, and nothing reports it beyond a
+          ``cached_tokens`` of 0.
         * On ``anthropic/`` models, ``extra["reasoning_tokens"]`` is LiteLLM's estimate from
           the thinking text when Anthropic reports no count of its own.
         * A parameter LiteLLM recognizes is always transformed; ``allowed_openai_params`` forces
@@ -1953,6 +2032,13 @@ class LiteLLM(BaseLLM):
     # The Anthropic reasoning-token estimate (`token_counter` over the thinking text, used only
     # when the usage block carries no thinking count):
     # https://github.com/BerriAI/litellm/blob/v1.105.0/litellm/llms/anthropic/chat/transformation.py#L2296-L2303
+    # Default caching: a bare `claude-…` id routes to `anthropic` (observed: `get_llm_provider`
+    # in LiteLLM 1.105.0; pinned by `TestPromptCaching`). The 512-4096 minimum is the list in
+    # https://platform.claude.com/docs/en/build-with-claude/prompt-caching#cache-limitations.
+    # Bedrock gets no default because `bedrock-runtime` answers a top-level `cache_control` with
+    # a 400 ("Edge cases" under "Automatic caching" on that page); Vertex's route was not
+    # checked. That `cache_control=None` reaches no request is observed (LiteLLM 1.105.0,
+    # `test_turning_it_off_keeps_the_field_off_the_wire`).
 
     # Why a whole backend around what looks like one `litellm.completion` call: the executive
     # decision recorded in PR #1104 (design doc "LiteLLM as the sole backend for v1", never
@@ -2045,6 +2131,43 @@ class LiteLLM(BaseLLM):
         if self._drop_params is not None:
             params["drop_params"] = self._drop_params
         params.update(self._query_params)
+        # Anthropic caches nothing until a request asks it to, so without this every turn of the
+        # loop re-bills the whole conversation at the full input price. The top-level field is
+        # Anthropic's automatic caching: the breakpoint goes on the last cacheable block and moves
+        # forward each turn, so each call reads the prior conversation from the cache. That is
+        # the best placement when the list only grows, the common case. A hook's one-turn message
+        # (`AddMessages`, transient by default: `IterationLimit`, `ContextWindowWarning`,
+        # `BudgetPool`) is appended last and gone next turn, so the automatic breakpoint then
+        # caches a prefix no later call repeats; the second breakpoint, on the last assistant
+        # message, is always in the part the next call repeats. It costs nothing in the common
+        # case ("Adding more `cache_control` breakpoints doesn't increase your costs",
+        # https://platform.claude.com/docs/en/build-with-claude/prompt-caching#understanding-cache-breakpoint-costs),
+        # and the two use 2 of Anthropic's 4 slots ("Combining with block-level caching", same
+        # page). Rejected: only the assistant breakpoint, which bills each turn's newest
+        # observation in full once in the common case to help the hook case. (Inferred from the
+        # docs; not yet measured on a live call.) Automatic caching:
+        # https://platform.claude.com/docs/en/build-with-claude/prompt-caching#automatic-caching
+        # A caller who sets either key, even to `None` (which LiteLLM then drops), or puts
+        # `cache_control` in the messages, has chosen their own caching and gets no default:
+        # ours next to 3 of theirs would pass the limit of 4, which Anthropic answers with a 400
+        # ("Edge cases", same section), and ours would replace a breakpoint they set with
+        # another TTL on the same block.
+        # The check is on the routed provider, not "claude" in the model name, because
+        # `openai/claude-…` through a proxy is not Anthropic's API. LiteLLM's `anthropic` route
+        # passes the field through
+        # (https://github.com/BerriAI/litellm/blob/v1.105.0/litellm/llms/anthropic/chat/transformation.py#L1645-L1647;
+        # observed on the wire with LiteLLM 1.105.0). Bedrock and Vertex are left out for the
+        # reasons in the comment below the class docstring.
+        # TODO(#1271): Claude on `bedrock/` and `vertex_ai/` gets no default yet.
+        # An `api_base` gateway on the `anthropic` route gets the default too; see #1961.
+        if (
+            "cache_control" not in params
+            and "cache_control_injection_points" not in params
+            and _provider_or_none(_litellm(), params) == "anthropic"
+            and not _carries_breakpoint(messages)
+        ):
+            params["cache_control"] = dict(_EPHEMERAL)
+            params["messages"] = _with_breakpoint_on_last_assistant(messages)
         # LiteLLM's own retries off, and the provider SDK's with them (`_RETRY_KEYWORDS`): JAZ's
         # retryer is hook- and budget-aware, and a second retry loop underneath it would silently
         # multiply attempts and spend. No query param can carry `num_retries`; the constructor

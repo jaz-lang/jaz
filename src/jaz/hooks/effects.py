@@ -392,6 +392,9 @@ class Abort(Effect):
 class DisableRecursion(Effect):
     """Withhold the recursive ``invoke`` tool from this invoke.
 
+    Under :func:`jaz.ainvoke` the tool is ``ainvoke``. The ``gather`` bound on that path stays,
+    since it also runs calls to async tools.
+
     Valid at :class:`InvokeEnter` only.
 
     Composition: a pure signal carrying no fields, so emitting it more than once is the same as
@@ -571,7 +574,7 @@ class AddToNamespace(Effect):
 
     It is therefore not how an input is added: an input binds in the REPL *and* renders in the
     user prompt, and adding one is :class:`AddInputs`, at :class:`InvokeEnter`. Nor is it how the
-    framework's ``invoke`` and ``__history__`` are provided: each is bound and described in the
+    framework's sub-invoke tool and ``__history__`` are provided: each is bound and described in the
     system prompt together unless :class:`DisableRecursion` or :class:`WithholdREPLHistory`
     withholds it, and binding either name here gives the agent a value the prompt describes
     differently or not at all.
@@ -580,9 +583,9 @@ class AddToNamespace(Effect):
     divergent value for the same name raises :class:`~jaz.exceptions.REPLInputConflictError`.
     Binding a name already present in the namespace also raises rather than clobbering it. A
     name that lives only in ``__builtins__`` — an allowed builtin such as ``len``, or what the
-    framework provides there, such as ``__history__`` or ``invoke`` — is not bound, so adding it
-    succeeds and shadows what was there, as an assignment in the agent's code would. Naming
-    ``__builtins__`` itself raises :class:`~jaz.exceptions.KeyEditDeniedError`.
+    framework provides there, such as ``__history__`` or the sub-invoke tool — is not bound, so
+    adding it succeeds and shadows what was there, as an assignment in the agent's code would.
+    Naming ``__builtins__`` itself raises :class:`~jaz.exceptions.KeyEditDeniedError`.
 
     Drops are applied before adds, so pairing a :class:`DropFromNamespace` with an add re-binds a
     name, and an add wins over a drop of the same name in the same turn. Pair with
@@ -637,19 +640,19 @@ class DropFromNamespace(Effect):
     executes, as ``del name`` in the agent's code would. It reaches any name bound in the
     namespace, whatever put it there — an invoke input, a hook's binding, a variable an earlier
     turn assigned. What ``__builtins__`` holds (an allowed builtin such as ``len``, or the
-    framework's ``__history__`` and ``invoke``) is not bound unless a variable shadows it, so
-    naming it is a missing target, as ``del len`` raises ``NameError``; dropping a shadow
-    removes only the shadow, and the original shows again. Dropping an input ends its protection
-    from reassignment by agent code for the rest of the invoke, so a drop-then-add refresh leaves
-    the name unprotected.
+    names the framework provides there, such as ``__history__``) is not bound unless a variable
+    shadows it, so naming it is a missing target, as ``del len`` raises ``NameError``; dropping
+    a shadow removes only the shadow, and the original shows again. Dropping an input ends its
+    protection from reassignment by agent code for the rest of the invoke, so a drop-then-add
+    refresh leaves the name unprotected.
 
-    The prompt is untouched, so this is not how an input, ``invoke`` or ``__history__`` is taken
-    away: each is described in the prompt, and dropping the binding alone leaves the agent told
-    about a name that raises ``NameError``. Un-passing an input is :class:`DropInputs`, which
-    removes it from the user prompt and the REPL together, at :class:`InvokeEnter`; withholding
-    ``invoke`` or ``__history__`` is :class:`DisableRecursion` or :class:`WithholdREPLHistory`,
-    which the system prompt follows likewise. Use this effect for names the prompt does not
-    describe.
+    The prompt is untouched, so this is not how an input, the sub-invoke tool or
+    ``__history__`` is taken away: each is described in the prompt, and dropping the binding
+    alone leaves the agent told about a name that raises ``NameError``. Un-passing an input is
+    :class:`DropInputs`, which removes it from the user prompt and the REPL together, at
+    :class:`InvokeEnter`; withholding the sub-invoke tool or ``__history__`` is
+    :class:`DisableRecursion` or :class:`WithholdREPLHistory`, which the system prompt follows
+    likewise. Use this effect for names the prompt does not describe.
 
     Composition: every drop's ``names`` are combined into one set and applied once, so the
     outcome does not depend on hook order. Two hooks naming the same bound name therefore

@@ -3,6 +3,30 @@
 All notable user-facing changes to JAZ. Versions follow the distribution on PyPI
 (`jaz-lang`); the import name is `jaz`.
 
+## 0.2.0 — 2026-12-01
+
+### Breaking changes
+
+- **Under `jaz.ainvoke` the agent's sub-invoke tool is `ainvoke`, which it awaits**
+  (`result = await ainvoke(task=...)`), so sub-agents no longer block the event loop, and
+  the agent gets `gather` to run several at once. Concurrent sub-invokes can exceed a
+  `BudgetPool` limit by about the number of LLM queries running at once, and recording or
+  replay can attribute them out of order. `jaz.invoke` runs are unchanged.
+- **A custom REPL or protocol must accept an `is_async` keyword** in `BaseREPL.initialize`
+  and `BaseProtocol.render_initial_message_list` to run under `jaz.ainvoke`. When it is
+  `True`, a REPL binds the sub-invoke as `ainvoke` instead of `invoke`, and binds `gather`;
+  a `subinvoke_description` written for `invoke` no longer applies, so set
+  `async_subinvoke_description`. A custom prompt template keeps rendering, but must name the
+  tool with `subinvoke_name` (`ainvoke` there), and describes `gather` only through
+  `gather_description`.
+
+### Fixed
+
+- **Agents on Anthropic models use prompt caching**, so each turn reads the conversation so far
+  at the cache price. Cache writes cost 25% more, so a run of a single turn costs slightly
+  more. This covers `anthropic/…` and bare `claude-…` models, not Bedrock or Vertex.
+  `cache_control=None` turns it off; breakpoints you place yourself replace the default.
+
 ## 0.2.0b3 — 2026-12-01
 
 ### Added

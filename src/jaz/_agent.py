@@ -48,6 +48,19 @@ from .repl._types import (
 )
 
 
+def _path_keyword(is_async: bool) -> dict[str, bool]:
+    """The ``is_async`` keyword for ``BaseREPL.initialize`` and
+    ``BaseProtocol.render_initial_message_list``: passed on the async path only."""
+    # Omitted on the sync path, where it would be `False`, the default, so that a REPL or
+    # protocol override written before the keyword existed still runs under `jaz.invoke`
+    # (observed in review of #1912: a `PythonREPL` subclass with the old `initialize` raised
+    # `TypeError: unexpected keyword argument 'is_async'` on plain `jaz.invoke`). Only the
+    # async path, which needs `gather`, requires an override to accept it. Implementation
+    # choice, not decided by the user.
+    # TODO(#1929): replaced, with `is_async`, by the list of framework tools to bind.
+    return {"is_async": True} if is_async else {}
+
+
 class Agent:
     def __init__(
         self,
@@ -850,12 +863,14 @@ class Agent:
         *,
         subinvoke: Subinvoke | None,
         repl_history_withheld: bool,
+        is_async: bool,
     ) -> tuple[object, list[MessageDict]]:
         """Build this invoke's REPL state and opening messages, or take up ``thread``'s.
 
         Shared by the sync and async paths. ``inputs`` are the committed inputs (after the
         ``AddInputs`` / ``DropInputs`` fold) and ``subinvoke`` the primitive to bind, ``None``
-        when a ``DisableRecursion`` withheld it. Given a ``thread`` that no invoke has opened,
+        when a ``DisableRecursion`` withheld it, and ``is_async`` whether this is the async path,
+        which binds and describes ``gather`` either way. Given a ``thread`` that no invoke has opened,
         what is built here is left on it for the next invoke to continue.
         """
         self._thread = thread
@@ -866,6 +881,7 @@ class Agent:
                 scope,
                 subinvoke=subinvoke,
                 repl_history_withheld=repl_history_withheld,
+                is_async=is_async,
             )
         # The configured REPL is a stateless template; `initialize` returns this run's
         # per-invoke state (#1058), threaded into every exec. The REPL namespace is DERIVED
@@ -877,6 +893,7 @@ class Agent:
             subinvoke=subinvoke if thread is None else thread.relay(subinvoke),
             session_id=uuid.uuid4().hex[:8],
             repl_history_withheld=repl_history_withheld,
+            **_path_keyword(is_async),
         )
         # The protocol opener gets the config template (it reads only config: description,
         # history description), and the primitive itself to describe, not a thread's relay.
@@ -886,6 +903,7 @@ class Agent:
             self.repl_template,
             subinvoke=subinvoke,
             repl_history_withheld=repl_history_withheld,
+            **_path_keyword(is_async),
         )
         # A custom BaseProtocol must return a non-empty opener. Guard it loudly here (the
         # load-bearing half of the old iteration-0 footer assert, #705): an empty list
@@ -897,6 +915,7 @@ class Agent:
             # Before the first query, so that an invoke that fails or is interrupted leaves
             # a thread the next one can continue.
             thread.state, thread.messages = state, messages
+            thread._is_async = is_async
         return state, messages
 
     def _continue_thread(
@@ -907,10 +926,18 @@ class Agent:
         *,
         subinvoke: Subinvoke | None,
         repl_history_withheld: bool,
+        is_async: bool,
     ) -> tuple[object, list[MessageDict]]:
         """Open this invoke's turn in ``thread``: bind its inputs in the thread's REPL state
         and append the user message that renders them. See :class:`~jaz._thread.Thread` for
         what the first invoke fixed."""
+        if thread._is_async != is_async:
+            raise ValueError(
+                f"This thread was opened by {'an async' if thread._is_async else 'a sync'} "
+                f"invoke and cannot be continued by {'an async' if is_async else 'a sync'} "
+                "one: its REPL holds the other path's sub-invoke tool. Continue it on the "
+                "path that opened it."
+            )
         state, messages = thread.state, thread.messages
         assert messages is not None
         thread.follow(subinvoke)
@@ -946,6 +973,7 @@ class Agent:
             repl,
             subinvoke=subinvoke if thread.binds_invoke else None,
             repl_history_withheld=repl_history_withheld,
+            **_path_keyword(is_async),
         )
         turn = [message for message in opener if message.get("role") != "system"]
         assert turn, "render_initial_message_list returned no message for the turn"
@@ -1075,6 +1103,7 @@ class Agent:
                     scope,
                     subinvoke=effective_subinvoke,
                     repl_history_withheld=repl_history_withheld,
+                    is_async=False,
                 )
 
             # (Invoke-level AddInputs/DropInputs were already folded into `inputs` above via
@@ -1363,6 +1392,7 @@ class Agent:
                     scope,
                     subinvoke=effective_subinvoke,
                     repl_history_withheld=repl_history_withheld,
+                    is_async=True,
                 )
 
             # (AddInputs/DropInputs already folded into `inputs` above via _apply_input_effects

@@ -558,9 +558,8 @@ def configure(
             ``exec_timeout``), the sandbox allow-lists, and the rest of the REPL's settings (see
             :class:`PythonREPL`).
         protocol: The LLM↔REPL codec — a :class:`BaseProtocol` such
-            as ``CodeOnlyProtocol(max_invoke_input_length=20000)``. Its constructor takes the
-            ``*_template`` prompt-template names, ``max_invoke_input_length``,
-            ``max_repl_output_length`` and ``subinvoke_description``.
+            as ``CodeOnlyProtocol(max_invoke_input_length=20000)``; see that class for the
+            settings its constructor takes.
 
     Examples:
         jaz.configure(repl=PythonREPL(exec_timeout=60))

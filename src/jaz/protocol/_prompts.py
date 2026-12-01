@@ -135,6 +135,9 @@ def get_system_prompt(
     *,
     system_prompt_template: str = "jaz/system_prompt.jinja2",
     subinvoke_description: str | None,
+    # The name the templates call the primitive by (`invoke`, or `ainvoke` on the async path;
+    # see `jaz._subinvoke.subinvoke_name`). Only read where `subinvoke_description` is present.
+    subinvoke_name: str = "invoke",
     repl: BaseREPL[Any],
     scoped_inputs: Sequence[RenderedInput] = (),
     # The wire-format instruction block, owned and supplied by the BaseProtocol
@@ -153,6 +156,10 @@ def get_system_prompt(
     # two and passes the result. Defaults to `None` so a direct caller renders a prompt that
     # simply does not mention history.
     repl_history_description: str | None = None,
+    # `gather`'s catalog entry, present exactly on the async path, where the REPL binds it
+    # whether or not the sub-invoke tool is bound (see `CodeOnlyProtocol`). Gated in the
+    # template on presence, as the tool's entry is.
+    gather_description: str | None = None,
 ) -> str:
     # Scoped inputs (ambient via `jaz.scope`) render here in the SYSTEM prompt,
     # not the user prompt: they are global/ambient to the whole invoke — like the
@@ -262,6 +269,12 @@ def get_system_prompt(
             )
         ),
         subinvoke_description=subinvoke_description,
+        subinvoke_name=subinvoke_name,
+        gather_description=(
+            None
+            if gather_description is None
+            else require_description(gather_description, seam="gather_description")
+        ),
         scoped_inputs=scoped_inputs,
     )
 
@@ -282,6 +295,8 @@ def get_user_prompt(
     # description. Defaulted so direct callers
     # that never recurse render without the sentence.
     subinvoke_description: str | None = None,
+    # As for `get_system_prompt`.
+    subinvoke_name: str = "invoke",
 ) -> str:
     """Render the user prompt: the explicit per-invoke inputs, laid out by the template.
 
@@ -352,4 +367,5 @@ def get_user_prompt(
         # `inputs` is empty only when no inputs were passed, so the template's `{% if inputs %}`
         # guard drops the sentence entirely.
         subinvoke_description=subinvoke_description,
+        subinvoke_name=subinvoke_name,
     )

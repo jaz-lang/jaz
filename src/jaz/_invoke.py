@@ -293,6 +293,7 @@ def _build_invoke_setup(
     config_override: ConfigOverride | None = None,
     parent_scope: dict[str, object] | None = None,
     inputs: dict[str, object],
+    is_async: bool,
 ) -> _InvokeSetup:
     """Resolve all infrastructure shared between the sync and async paths.
 
@@ -413,16 +414,19 @@ def _build_invoke_setup(
         parent_invoke_id=invoke_id,
     )
 
-    # Build the recursive sub-invoke primitive the agent calls as the bare name `invoke`. Built
-    # *unconditionally*: the framework imposes no recursion cap, and the one thing that withholds
-    # the tool — a DisableRecursion effect at InvokeEnter (RecursionLimit at the cap) — is only
-    # known once the Agent is running, so the Agent nulls it out then rather than choosing here
-    # between two prebuilt variants (see `get_subinvoke` for why "the invoke tool without invoke"
-    # is just `None`). User tool namespaces are ordinary inputs, not passed here. Passed as named
-    # arguments rather than a shared kwargs dict: a `dict[str, Any]` splat costs the type checking
-    # of these kwargs against `get_subinvoke`'s signature.
+    # Build the recursive sub-invoke primitive the agent calls as the bare name `invoke`
+    # (`ainvoke` on the async path). Built *unconditionally*: the framework imposes no recursion
+    # cap, and the one thing that withholds the tool — a DisableRecursion effect at InvokeEnter
+    # (RecursionLimit at the cap) — is only known once the Agent is running, so the Agent nulls
+    # it out then rather than choosing here between two prebuilt variants (see `get_subinvoke`
+    # for why "the invoke tool without invoke" is just `None`). User tool namespaces are ordinary
+    # inputs, not passed here. Passed as named arguments rather than a shared kwargs dict: a
+    # `dict[str, Any]` splat costs the type checking of these kwargs against `get_subinvoke`'s
+    # signature.
     subinvoke: Subinvoke = get_subinvoke(
-        _invoke,
+        # The async path builds `ainvoke` over `_ainvoke`, so the agent's sub-invokes stay on
+        # the async path (see `get_subinvoke`).
+        _ainvoke if is_async else _invoke,
         child_prehook,
         # Snapshot of this level's scope, bound as data so it propagates to
         # nested invokes across thread/task hops (see `parent_scope` above).
@@ -539,6 +543,7 @@ def _invoke(
         config_override=config_override,
         parent_scope=parent_scope,
         inputs=inputs,
+        is_async=False,
     )
     # Publish the child prehook so the *public* jaz.invoke reached from inside this
     # agent (same thread — e.g. a human-written tool that calls jaz.invoke) inherits
@@ -598,6 +603,7 @@ async def _ainvoke(
         config_override=config_override,
         parent_scope=parent_scope,
         inputs=inputs,
+        is_async=True,
     )
 
     _prehook_token = _set_current_prehook(s.child_prehook)
@@ -635,6 +641,8 @@ async def _ainvoke(
 
 def _extract_config_override(
     args: tuple["Hook | ConfigOverride", ...],
+    *,
+    name: str = "invoke",
 ) -> tuple[ConfigOverride | None, tuple[Hook, ...]]:
     """Split a positional ``ConfigOverride`` out of the leading invoke arguments.
 
@@ -662,7 +670,7 @@ def _extract_config_override(
             hooks.append(arg)
     if len(overrides) > 1:
         raise TypeError(
-            "invoke() got more than one ConfigOverride positional argument; an invoke takes a "
+            f"{name}() got more than one ConfigOverride positional argument; an invoke takes a "
             "single local config override. Pass exactly one ConfigOverride (compose the "
             "overrides into one, or put the shared part in a `with jaz.ConfigOverride(...):` "
             "block)."
@@ -670,7 +678,7 @@ def _extract_config_override(
     return (overrides[0] if overrides else None), tuple(hooks)
 
 
-def _non_hook_positional_message(arg: object) -> str:
+def _non_hook_positional_message(arg: object, *, name: str = "invoke") -> str:
     """The ``TypeError`` text for a positional argument that is not a hook.
 
     A hook/config class needs instantiation, a prompt (``str``/t-string) belongs in a
@@ -687,39 +695,41 @@ def _non_hook_positional_message(arg: object) -> str:
         # quoted back (its interpolations are already evaluated), so it gets a schematic form.
         if isinstance(arg, str):
             excerpt = arg if len(arg) <= 40 else arg[:37] + "..."
-            corrected = f"invoke(task={excerpt!r})"
+            corrected = f"{name}(task={excerpt!r})"
             if len(arg) > 40:
                 corrected += " (prompt truncated)"
         else:
-            corrected = 'invoke(task=t"...")'
+            corrected = f'{name}(task=t"...")'
         return (
-            f"invoke() got the prompt as a positional argument ({kind}). The prompt is an "
-            f"input, passed by keyword, e.g., {corrected}. invoke()'s positional arguments are "
+            f"{name}() got the prompt as a positional argument ({kind}). The prompt is an "
+            f"input, passed by keyword, e.g., {corrected}. {name}()'s positional arguments are "
             "hooks and an optional ConfigOverride; every input — the prompt, data, tools — "
             "is a keyword argument."
         )
     if isinstance(arg, type) and issubclass(arg, (Hook, ConfigOverride)):
         shown = arg.__name__
         return (
-            f"invoke() got the {shown} class rather than an instance. Hooks and "
-            f"ConfigOverride are passed as instances, e.g., invoke({shown}(...), task=...)."
+            f"{name}() got the {shown} class rather than an instance. Hooks and "
+            f"ConfigOverride are passed as instances, e.g., {name}({shown}(...), task=...)."
         )
     if isinstance(arg, type) or get_origin(arg) is not None:
         shown = arg.__name__ if isinstance(arg, type) else repr(arg)
         return (
-            f"invoke() got a type ({shown}) as a positional argument. A return type is "
-            f"declared with the ReturnType hook, e.g., invoke(ReturnType({shown}), task=...). "
-            "invoke()'s positional arguments are hooks and an optional ConfigOverride."
+            f"{name}() got a type ({shown}) as a positional argument. A return type is "
+            f"declared with the ReturnType hook, e.g., {name}(ReturnType({shown}), task=...). "
+            f"{name}()'s positional arguments are hooks and an optional ConfigOverride."
         )
     return (
-        f"invoke() got a positional argument of type {kind}, which is not a hook. Pass data "
-        f"and tools as keyword inputs, e.g., invoke(task=..., my_data=...). invoke()'s positional "
+        f"{name}() got a positional argument of type {kind}, which is not a hook. Pass data "
+        f"and tools as keyword inputs, e.g., {name}(task=..., my_data=...). {name}()'s positional "
         "arguments are hooks and an optional ConfigOverride."
     )
 
 
 def _resolve_invoke_hooks(
     local_hooks: tuple[Hook, ...],
+    *,
+    name: str = "invoke",
 ) -> list[Hook]:
     """Resolve the effective hook list for an invoke.
 
@@ -752,13 +762,13 @@ def _resolve_invoke_hooks(
     # back as the observation it self-corrects from).
     for hook in local_hooks:
         if not isinstance(hook, Hook):
-            raise TypeError(_non_hook_positional_message(hook))
+            raise TypeError(_non_hook_positional_message(hook, name=name))
     # The "no hook means no contract" reading is deliberate (#568): an absent hook means the
     # feature is off, consistent with every other flag that became a hook, rather than an implicit
     # `ReturnType(None)`.
     if sum(isinstance(h, ReturnType) for h in local_hooks) > 1:
         raise TypeError(
-            "invoke() got more than one ReturnType(...) hook; an invoke has a single "
+            f"{name}() got more than one ReturnType(...) hook; an invoke has a single "
             "return type. Pass exactly one ReturnType(...)."
         )
     return list(local_hooks)
@@ -943,15 +953,68 @@ async def ainvoke(
     **inputs: object,
 ) -> object:
     """Async version of :func:`invoke`. Runs the agent loop without blocking the event loop,
-    enabling concurrent execution via ``asyncio.gather`` or similar patterns. It also lets the
-    agent write async code with top-level ``await`` in its REPL, which :func:`invoke` does not.
+    enabling concurrent execution via ``asyncio.gather`` or similar patterns.
+
+    Use it instead of :func:`invoke` when:
+
+    - a tool you pass in is async: the agent's REPL supports top-level ``await``, so the
+      agent can ``await`` the tool directly;
+    - you are calling from async code, such as inside an ``asyncio`` task: :func:`invoke`
+      would block the event loop for the whole run;
+    - you want the agent to write async code or run sub-agents concurrently.
+
+    The agent's REPL runs on the async path, and its sub-invoke primitive is ``ainvoke``, a
+    coroutine function it must ``await``, in place of :func:`invoke`'s ``invoke``. Disabling
+    recursion (for example by :class:`~jaz.hooks.RecursionLimit` at its cap) withholds it.
+    The agent also gets a ``gather`` function for running awaitables concurrently, such as
+    sub-invokes or calls to async tools, whether or not recursion is enabled. If one of them
+    raises, the others are cancelled, and failures that happen at once reach the agent
+    together as an ``ExceptionGroup``.
+
+    The REPL's import allow-list is unchanged: ``asyncio`` stays forbidden unless you allow it.
+    Allowing it lets agent code start subprocesses, shell commands included. Passing an
+    ``asyncio`` synchronization object or queue as an input (an ``asyncio.Event``, ``Lock``,
+    ``Semaphore``, ``Queue`` and the like) does too. The default sandbox blocks attributes that
+    start with two underscores, but these objects have a ``_get_loop()`` method, which starts
+    with one and returns the running event loop, and the loop's ``subprocess_shell`` method runs a shell
+    command: ``await ev._get_loop().subprocess_shell(protocol_factory, "...")``. Passing
+    functions such as ``asyncio.sleep`` does not expose the loop this way.
 
     Arguments are identical to :func:`invoke` — see it for full documentation.
+
+    Limitations:
+
+    - Recording and replay currently assume invokes start in a fixed order, so concurrent
+      sub-invokes can be attributed or replayed out of order.
+    - Concurrent sub-invokes can exceed a :class:`~jaz.hooks.BudgetPool` limit by about the
+      number of LLM queries running at once, since each query is checked against the budget
+      before the others are counted.
     """
+    # The ainvoke-for-ainvoke surface is the user's design (2026-11-24): the async path binds
+    # `ainvoke` instead of `invoke` rather than beside it. `asyncio` is not added to the import
+    # allow-list (implementation choice, not decided by the user, whose first proposal forced it
+    # in) because the module reaches a shell (observed: `asyncio.create_subprocess_shell`
+    # ran `head /etc/passwd` with `allowed_imports=["asyncio"]` and nothing else allowed, on
+    # `develop` at 03c17d0e); `gather` covers the fan-out the agent needed it for.
+    # The object warning is observed too: with `asyncio.Event()` or `asyncio.Semaphore` passed as
+    # an input and nothing allowed, `x._get_loop().subprocess_shell(...)` ran `touch` (Python
+    # 3.12.11, on this branch). `_get_loop` is single-underscore, so the default `!__*` attribute
+    # rule allows it; it comes from `asyncio.mixins._LoopBoundMixin`, which Lock, Event,
+    # Condition, Semaphore, BoundedSemaphore, Barrier and Queue share (checked with `issubclass`
+    # on 3.12.11). Passed functions did not leak in the same probe: `asyncio.sleep`,
+    # `asyncio.wait_for` and `gather` reach no frame, as `cr_frame`/`f_globals`/`__module__` are
+    # refused.
+    # An `ainvoke(...)` the agent never awaits does not run, as with any coroutine; that is how
+    # async works rather than a limitation of this API (the user's call, review of #1912,
+    # 2026-11-27), so it is not listed. #1911 tracks telling the agent about one.
+    # Open limitations: replay under concurrency is #1831
+    # (TrajectoryReplay) and #1310 (ATIFReplay); the BudgetPool overrun is #1913.
     # Split the positional ConfigOverride out, then resolve the hooks from the remaining
     # positional arguments. See `invoke`.
-    config_override, local_hooks = _extract_config_override(local_config_hooks)
-    hooks = _resolve_invoke_hooks(local_hooks)
+    config_override, local_hooks = _extract_config_override(
+        local_config_hooks, name="ainvoke"
+    )
+    hooks = _resolve_invoke_hooks(local_hooks, name="ainvoke")
 
     prehook = get_active_prehook() or Prehook(repl_depth=1)
 

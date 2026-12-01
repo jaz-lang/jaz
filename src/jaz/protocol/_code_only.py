@@ -55,6 +55,8 @@ from typing import TYPE_CHECKING, Any
 from jaz._component import repr_call
 
 from .._string_utils import abbreviate_string
+from .._subinvoke import check_path, gather, subinvoke_name
+from .._value_rendering import _get_doc, _get_signature
 from ..exceptions import _JazInternalError
 from ..repl._types import Continue
 from ._base import BaseProtocol
@@ -155,6 +157,9 @@ class CodeOnlyProtocol(BaseProtocol):
       any error message the agent's own code printed early (see ``render_observation``).
     - ``subinvoke_description``: an authored description of the recursive ``invoke`` tool in
       place of the one derived from its closure (see :meth:`get_subinvoke_description`).
+    - ``async_subinvoke_description``: the same for ``ainvoke``, the tool bound in runs started
+      with :func:`jaz.ainvoke`. Each setting applies only to its own tool, so a description
+      written for ``invoke`` never replaces the one that tells the agent to ``await``.
     """
 
     # These were previously read *ambiently*, off `config.protocol.*` at each use site, while
@@ -204,6 +209,13 @@ class CodeOnlyProtocol(BaseProtocol):
         # settings are its complete rendering surface, and authoring this text is a rendering
         # setting like the templates beside it, not something a host should have to subclass for.
         subinvoke_description: str | None = None,
+        # The same for the `ainvoke` tool bound under `jaz.ainvoke`. A separate setting rather than
+        # one string for both (the user's call, 2026-11-24, over a fixed async sentence in the
+        # template or a doc warning only): the derived `ainvoke` description is the only text that
+        # tells the agent to `await`, so a description written for `invoke` must not replace it.
+        # The name, mirroring the setting above, is an implementation choice, not decided by the
+        # user.
+        async_subinvoke_description: str | None = None,
     ) -> None:
         # Range checks live with the settings they constrain, for the same reason the values
         # do: `Config` used to make these on the protocol's behalf, so a protocol constructed
@@ -225,15 +237,18 @@ class CodeOnlyProtocol(BaseProtocol):
         # setting is *set*, not returned, and it sits beside the two template-name checks above
         # whose wording it shares. The seam's own check (in `render_initial_message_list`) is
         # what names the class and method when an override returns the bad value.
-        if subinvoke_description is not None and (
-            not isinstance(subinvoke_description, str) or not subinvoke_description
+        for name, value in (
+            ("subinvoke_description", subinvoke_description),
+            ("async_subinvoke_description", async_subinvoke_description),
         ):
-            raise ValueError("subinvoke_description must be a non-empty string or None")
+            if value is not None and (not isinstance(value, str) or not value):
+                raise ValueError(f"{name} must be a non-empty string or None")
         self.system_prompt_template = system_prompt_template
         self.user_prompt_template = user_prompt_template
         self.max_invoke_input_length = max_invoke_input_length
         self.max_repl_output_length = max_repl_output_length
         self.subinvoke_description = subinvoke_description
+        self.async_subinvoke_description = async_subinvoke_description
 
     def __repr__(self) -> str:
         return repr_call(
@@ -243,6 +258,7 @@ class CodeOnlyProtocol(BaseProtocol):
             ("max_invoke_input_length", self.max_invoke_input_length),
             ("max_repl_output_length", self.max_repl_output_length),
             ("subinvoke_description", self.subinvoke_description),
+            ("async_subinvoke_description", self.async_subinvoke_description),
         )
 
     def parse(self, llm_response: LLMResponse) -> str:
@@ -359,8 +375,13 @@ class CodeOnlyProtocol(BaseProtocol):
         # Author-supplied override wins; otherwise fall back to the base's closure introspection.
         # An override advertises a narrower surface than the closure supports (see the
         # `subinvoke_description` constructor param) without swapping the executable tool.
-        if self.subinvoke_description is not None:
-            return self.subinvoke_description
+        authored = (
+            self.async_subinvoke_description
+            if subinvoke_name(subinvoke) == "ainvoke"
+            else self.subinvoke_description
+        )
+        if authored is not None:
+            return authored
         return super().get_subinvoke_description(subinvoke)
 
     def render_initial_message_list(
@@ -371,6 +392,7 @@ class CodeOnlyProtocol(BaseProtocol):
         *,
         subinvoke: Callable[..., object] | None,
         repl_history_withheld: bool,
+        is_async: bool = False,
     ) -> list[dict[str, Any]]:
         """Build the [system, user] opener.
 
@@ -392,6 +414,8 @@ class CodeOnlyProtocol(BaseProtocol):
         # and handed to get_system_prompt as a STRING, so that helper stays codec-agnostic.
         # `None` when there is no subinvoke.
         subinvoke_description: str | None = None
+        # What the templates call the tool; read only where the description is present.
+        name = "invoke" if subinvoke is None else subinvoke_name(subinvoke)
         if subinvoke is not None:
             # The same check the constructor applies to the `subinvoke_description` setting,
             # applied to an override's return value — including `None`, since the tool IS bound
@@ -416,6 +440,17 @@ class CodeOnlyProtocol(BaseProtocol):
                 repl_history_description,
                 seam=f"{type(repl).__name__}.repl_history_description",
             )
+        # `gather` is bound on the async path whether or not the sub-invoke tool is (see
+        # `jaz._subinvoke.subinvoke_bindings`), so it gets its own entry, derived from it as the
+        # tool's is. Not an authorable setting, unlike the tool's: nothing has asked for one
+        # (implementation choice, not decided by the user).
+        # TODO(#1929): rendered from the agent's list of framework tools, with the tool's entry.
+        check_path(subinvoke, is_async=is_async)
+        gather_description = (
+            f"- `gather{_get_signature(gather)}`: {_get_doc(gather)}"
+            if is_async
+            else None
+        )
         user_prompt = get_user_prompt(
             user_prompt_template=self.user_prompt_template,
             inputs=inputs,
@@ -430,10 +465,12 @@ class CodeOnlyProtocol(BaseProtocol):
             # subinvoke is bound, not whether a string is non-empty, and an empty string is
             # refused rather than read as "absent".
             subinvoke_description=subinvoke_description,
+            subinvoke_name=name,
         )
         system_prompt = get_system_prompt(
             system_prompt_template=self.system_prompt_template,
             subinvoke_description=subinvoke_description,
+            subinvoke_name=name,
             repl=repl,
             scoped_inputs=scoped_inputs,
             # The protocol owns the wire-format block and hands it to the template (#639);
@@ -447,6 +484,7 @@ class CodeOnlyProtocol(BaseProtocol):
             # block, and the protocol has no switch of its own for it: whether the section renders
             # is the REPL's description and the invoke's withholding, resolved above.
             repl_history_description=repl_history_description,
+            gather_description=gather_description,
         )
         return [
             {"role": "system", "content": system_prompt},

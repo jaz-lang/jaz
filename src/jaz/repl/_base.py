@@ -130,6 +130,8 @@ class BaseREPL[StateT](ABC):
         subinvoke: Callable[..., object] | None,
         session_id: str = "",
         repl_history_withheld: bool = False,
+        *,
+        is_async: bool = False,
     ) -> StateT:
         """Build one invoke's state — the REPL itself stays pure configuration.
 
@@ -152,13 +154,20 @@ class BaseREPL[StateT](ABC):
         Arguments:
             inputs: A dictionary of initial inputs to the REPL.
             subinvoke: The recursive sub-invoke primitive to bind in the REPL under the
-                bare name ``invoke``, or None to withhold it (recursion disabled).
+                bare name ``invoke``, or None to withhold it (recursion disabled). Under
+                :func:`jaz.ainvoke` it is a coroutine function, bound as ``ainvoke``.
+                ``jaz._subinvoke.subinvoke_bindings`` returns the names to bind.
             session_id: Unique session identifier for this REPL instance.
             repl_history_withheld: Whether a hook withheld ``__history__`` from this invoke with
                 :class:`~jaz.hooks.effects.WithholdREPLHistory`. A REPL that binds the name
                 (:attr:`~BaseREPL.repl_history_description` is not ``None``) then binds none; a REPL
                 that binds no such name ignores it. :meth:`update_repl_history` is still called
                 on every turn either way.
+            is_async: Passed, as ``True``, only when the invoke runs under :func:`jaz.ainvoke`,
+                so its code runs through :meth:`aexec`. A REPL that binds the framework's names
+                then binds ``gather``, for running awaitables concurrently, whether or not
+                ``subinvoke`` is given. A REPL used only under :func:`jaz.invoke` need not
+                accept it.
         Returns:
             A fresh instance of this REPL's own state type, holding everything the run needs.
         """

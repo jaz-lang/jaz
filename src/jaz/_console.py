@@ -886,10 +886,14 @@ class _SessionREPL(PythonREPL):
         subinvoke: Callable[..., object] | None,
         session_id: str = "",
         repl_history_withheld: bool = False,
+        *,
+        is_async: bool = False,
     ) -> PythonREPLState:
         # Built with no inputs, so that none is guarded against the agent's code, and
         # then re-seated on the session's namespace.
-        built = super().initialize({}, subinvoke, session_id, repl_history_withheld)
+        built = super().initialize(
+            {}, subinvoke, session_id, repl_history_withheld, is_async=is_async
+        )
         state = PythonREPLState(
             exec_globals=self._namespace,
             session_id=built.session_id,

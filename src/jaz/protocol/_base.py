@@ -25,6 +25,7 @@ from typing import TYPE_CHECKING, Any
 
 from jaz._property_contract import require_properties
 
+from .._subinvoke import subinvoke_name
 from .._value_rendering import _get_doc, _get_signature
 
 if TYPE_CHECKING:
@@ -149,6 +150,7 @@ class BaseProtocol(ABC):
         *,
         subinvoke: Callable[..., object] | None,
         repl_history_withheld: bool,
+        is_async: bool = False,
     ) -> list[dict[str, Any]]:
         """Encode the session opening into the initial message list (system + user).
 
@@ -180,6 +182,10 @@ class BaseProtocol(ABC):
                 when it is ``False`` and the REPL describes a record
                 (:attr:`~jaz.repl.BaseREPL.repl_history_description` is not ``None``), and is
                 omitted otherwise.
+            is_async: Passed, as ``True``, only when the invoke runs under :func:`jaz.ainvoke`,
+                where the REPL binds ``gather`` for running awaitables concurrently, whether or
+                not ``subinvoke`` is given. A protocol used only under :func:`jaz.invoke` need
+                not accept it.
 
         As with :meth:`~BaseProtocol.render_observation`, the driver folds any hook ``AddInputs`` /
         ``DropInputs`` into the REPL and prompt — not the protocol's job.
@@ -200,9 +206,11 @@ class BaseProtocol(ABC):
     # ``tests/protocol/test_code_only_protocol.py`` instead, where it costs nothing at runtime.
 
     def get_subinvoke_description(self, subinvoke: Callable[..., object]) -> str:
-        """The agent-facing description of the recursive sub-invoke tool (bound as ``invoke``).
+        """The agent-facing description of the recursive sub-invoke tool.
 
-        Rendered into the system prompt as the ``invoke`` catalog entry. Must return a non-empty
+        The tool is bound as ``invoke``, or as ``ainvoke`` under :func:`jaz.ainvoke`.
+
+        Rendered into the system prompt as the tool's catalog entry. Must return a non-empty
         string; :class:`CodeOnlyProtocol` refuses an empty or non-string return with ``ValueError``,
         since a bound tool described as nothing would render an empty block. The default introspects
         the bound closure — its signature and docstring ARE the description, so the two cannot
@@ -229,4 +237,4 @@ class BaseProtocol(ABC):
         # catalog line (`- \`invoke.helper()\`: ...`) that this one-liner silently drops.
         # `vars(subinvoke)` is EMPTY, and `test_the_subinvoke_carries_no_public_attributes` pins
         # that, so attaching one to the tool fails there rather than vanishing from the prompt.
-        return f"- `invoke{_get_signature(subinvoke)}`: {_get_doc(subinvoke)}"
+        return f"- `{subinvoke_name(subinvoke)}{_get_signature(subinvoke)}`: {_get_doc(subinvoke)}"

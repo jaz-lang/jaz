@@ -17,8 +17,11 @@ from __future__ import annotations
 
 import functools
 import inspect
+from collections.abc import Awaitable
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, cast
+
+from ._subinvoke import subinvoke_name
 
 if TYPE_CHECKING:
     from ._messages import MessageDict
@@ -46,6 +49,9 @@ class Thread:
       recursion is disabled finds ``invoke`` bound and raising, and one that may recurse
       where the first could not finds no ``invoke``: its opening message does not offer
       one.
+    - A thread stays on the path its first invoke took: one opened by an async invoke is
+      continued only by async ones, and a sync one only by sync ones. Continuing it on the
+      other path raises ``ValueError``.
     - A later invoke's inputs are bound as variables: agent code may reassign them, which
       it may not do to the first invoke's. An input that a later invoke does not pass
       again stays bound, with the value it had.
@@ -84,6 +90,12 @@ class Thread:
     # Whether the first invoke bound `invoke` in the state, which later ones cannot change.
     _binds_invoke: bool = field(default=False, repr=False)
 
+    # Whether the first invoke ran on the async path. Its REPL bound the tool's relay and
+    # `gather` (or not) for that path, and a turn on the other path would be offered a tool the
+    # state does not have (observed in review of #1912: a sync thread continued by `_ainvoke`
+    # rendered `ainvoke()` while the REPL held `invoke`).
+    _is_async: bool = field(default=False, repr=False)
+
     @property
     def is_open(self) -> bool:
         """Whether an invoke has built the state and opened the conversation."""
@@ -111,13 +123,26 @@ class Thread:
         if subinvoke is None:
             return None
 
-        def invoke(*args: object, **kwargs: object) -> object:
+        def current_or_raise() -> Subinvoke:
             current = self._subinvoke
             if current is None:
                 raise RuntimeError(
-                    "invoke() is not available in this turn: recursion is disabled for it."
+                    f"{subinvoke_name(subinvoke)}() is not available in this turn: recursion "
+                    "is disabled for it."
                 )
-            return current(*args, **kwargs)
+            return current
+
+        # A coroutine function for an async primitive, so that the relay is bound and described
+        # as `ainvoke` (`subinvoke_name` reads the callable's kind) and agent code awaits it.
+        async def relay_async(*args: object, **kwargs: object) -> object:
+            return await cast(Awaitable[object], current_or_raise()(*args, **kwargs))
+
+        def relay_sync(*args: object, **kwargs: object) -> object:
+            return current_or_raise()(*args, **kwargs)
+
+        invoke: Subinvoke = (
+            relay_async if inspect.iscoroutinefunction(subinvoke) else relay_sync
+        )
 
         # What agent code reads of `invoke` (its name, `help`, its signature) is the
         # primitive's. Without `__wrapped__`, which would keep the first invoke's primitive

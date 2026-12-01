@@ -16,11 +16,18 @@ You have access to the `__history__` magic variable containing the history of yo
 {% endif %}
 {% if subinvoke_description is not none %}
 
-To launch a sub-invoke (sub-agent or LLM call), call the `invoke` function described below,
+To launch a sub-invoke (sub-agent or LLM call), call the `{{ subinvoke_name }}` function described below,
 which is already available in your REPL and the REPLs of recursive sub-invokes.
-<invoke type="function">
+<{{ subinvoke_name }} type="function">
 {{ subinvoke_description }}
-</invoke>
+</{{ subinvoke_name }}>
+{% endif %}
+{% if gather_description is not none %}
+
+To run several awaitables concurrently, such as calls to async tools{% if subinvoke_description is not none %} or to `{{ subinvoke_name }}`{% endif %}, call the `gather` function described below, which is already available in your REPL.
+<gather type="function">
+{{ gather_description }}
+</gather>
 {% endif %}
 {% if scoped_inputs %}
 
@@ -34,5 +41,5 @@ which is already available in your REPL and the REPLs of recursive sub-invokes.
 {% set names = scoped_inputs | map(attribute="name") | list %}{% set plural = names | length > 1 %}
 The scoped variable{{ "s" if plural else "" }} `{{ names | join("`, `") }}` {{ "are" if plural else "is" }} available in your REPL with descriptions given above.
 {# Gated on the description being present, not a separate flag: the sentence is true exactly when the agent is shown an `invoke`. See get_system_prompt. #}
-{% if subinvoke_description is not none %}{{ "They are" if plural else "It is" }} also automatically available to every `invoke()` you make, so do not pass {{ "them" if plural else "it" }} explicitly to sub-invokes.
+{% if subinvoke_description is not none %}{{ "They are" if plural else "It is" }} also automatically available to every `{{ subinvoke_name }}()` you make, so do not pass {{ "them" if plural else "it" }} explicitly to sub-invokes.
 {% endif %}{% endif %}

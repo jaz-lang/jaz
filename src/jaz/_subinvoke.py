@@ -3,7 +3,9 @@
 This module builds the single callable an agent uses to spawn a sub-agent. It is NOT the
 public host-side :func:`jaz.invoke` — it is a per-invoke closure over that primitive which
 re-bases the ancestor config / hook / prehook context across thread boundaries before
-delegating.
+delegating. Under :func:`jaz.ainvoke` the primitive is a coroutine function bound as
+``ainvoke`` instead, and :func:`gather`, for running awaitables concurrently, is bound on that
+path whether or not the primitive is.
 """
 
 # The agent used to reach this as ``jaz.invoke(...)``, through a one-member tool namespace
@@ -26,8 +28,11 @@ delegating.
 
 from __future__ import annotations
 
+import asyncio
+import inspect
 import logging
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable, Iterator
+from contextlib import contextmanager
 from typing import TYPE_CHECKING
 
 logger = logging.getLogger(__name__)
@@ -45,13 +50,125 @@ if TYPE_CHECKING:
 type Subinvoke = Callable[..., object]
 
 
+def subinvoke_name(subinvoke: Subinvoke) -> str:
+    """The name the agent reaches ``subinvoke`` by: ``ainvoke`` for the async primitive, else ``invoke``."""
+    # Read off the callable rather than passed alongside it: the REPL binds it, the protocol
+    # describes it and the templates name it, and a separate flag would let those three disagree.
+    return "ainvoke" if inspect.iscoroutinefunction(subinvoke) else "invoke"
+
+
+def check_path(subinvoke: Subinvoke | None, *, is_async: bool) -> None:
+    """Refuse a ``subinvoke`` whose kind disagrees with ``is_async``."""
+    # The tool's name comes from the callable alone (`subinvoke_name`), but whether the run is on
+    # the async path also arrives as `is_async`, which is what decides `gather` when no tool is
+    # bound. Checked where both are read (the REPL's bindings and the protocol's prompt), so the
+    # two signals cannot disagree silently: an `ainvoke` bound without `gather`, or `gather`
+    # described beside a sync `invoke`.
+    # TODO(#1929): one list of framework tools, decided by the agent, replaces both signals.
+    from jaz.exceptions import _JazInternalError
+
+    if subinvoke is not None and (subinvoke_name(subinvoke) == "ainvoke") != is_async:
+        raise _JazInternalError(
+            f"sub-invoke tool {subinvoke_name(subinvoke)!r} passed with is_async={is_async}: "
+            "the async path binds `ainvoke` and the sync path `invoke`"
+        )
+
+
+def subinvoke_bindings(
+    subinvoke: Subinvoke | None, *, is_async: bool
+) -> dict[str, object]:
+    """The framework names a REPL binds: ``subinvoke`` under :func:`subinvoke_name`, when there
+    is one, and :func:`gather` on the async path."""
+    # `gather` follows the path, not the primitive (the user's call, review of #1912,
+    # 2026-11-27): it runs any awaitables, so an agent with async tools needs it whether or not
+    # recursion is enabled, and withholding it with `ainvoke` left such an agent no way to run
+    # them concurrently. Withholding it together with `ainvoke` was the rejected alternative.
+    check_path(subinvoke, is_async=is_async)
+    bindings: dict[str, object] = {}
+    if subinvoke is not None:
+        bindings[subinvoke_name(subinvoke)] = subinvoke
+    if is_async:
+        bindings["gather"] = gather
+    return bindings
+
+
+async def gather[T](*awaitables: Awaitable[T]) -> list[T]:
+    """Run awaitables concurrently and return their results as a list, in the order given.
+
+    Pass it the calls to run, without awaiting them first, and await the result:
+    ``a, b = await gather(fetch(x), fetch(y))``. Any awaitable works, such as calls to async
+    tools.
+
+    If one of them raises, the others are cancelled and its exception is raised. If several
+    raise at once, they are raised together as an `ExceptionGroup`.
+    """
+    # PROMPT TEXT: rendered into the async system prompt as `gather`'s catalog entry (see
+    # `CodeOnlyProtocol.render_initial_message_list`). A `FatalError` among several failures is
+    # raised on its own (below), which the agent has no use for knowing.
+
+    # Built on `asyncio.TaskGroup` rather than wrapping `asyncio.gather`, whose first exception
+    # leaves the other awaitables running ("won't be cancelled and will continue to run":
+    # https://docs.python.org/3/library/asyncio-task.html#asyncio.gather). A sub-invoke left
+    # running after the call that started it keeps spending, unseen, until the root's event loop
+    # shuts down. A TaskGroup cancels the rest and waits for them, so nothing outlives the call
+    # (https://docs.python.org/3/library/asyncio-task.html#task-groups). The user chose this over
+    # binding `create_task`, which would let a task outlive the exec that created it.
+    #
+    # A TaskGroup raises a group even for one failure. That one is unwrapped, so the agent's
+    # traceback names the exception it would get from a lone `await`. A `FatalError` is unwrapped
+    # from a group of any size, at any depth: the REPL's guard that keeps agent code from
+    # swallowing one is `except FatalError: raise`, which does not match a group, so a group
+    # holding one would reach the agent's own `except Exception`. `is_fatal` does look inside
+    # groups, but only at the exec boundary, after the agent's handler has already caught it.
+    # The other failures in that group are dropped, as the fatal error ends the invoke anyway.
+    async def run(awaitable: Awaitable[T]) -> T:
+        # `TaskGroup.create_task` takes a coroutine, not any awaitable.
+        return await awaitable
+
+    unwrapped: BaseException | None = None
+    try:
+        async with asyncio.TaskGroup() as group:
+            tasks = [group.create_task(run(a)) for a in awaitables]
+    except BaseExceptionGroup as eg:
+        unwrapped = _first_fatal(eg)
+        if unwrapped is None and len(eg.exceptions) == 1:
+            unwrapped = eg.exceptions[0]
+        if unwrapped is None:
+            raise
+    else:
+        return [task.result() for task in tasks]
+    # Raised here, outside the `except`, rather than with `raise ... from None` inside it:
+    # `from None` overwrites the exception's own `__cause__`, and raising inside the handler
+    # would chain the group on as its `__context__`
+    # (https://docs.python.org/3/reference/simple_stmts.html#the-raise-statement).
+    raise unwrapped
+
+
+def _first_fatal(group: BaseExceptionGroup) -> BaseException | None:
+    """The first :class:`~jaz.exceptions.FatalError` in ``group``, searching nested groups."""
+    from jaz.exceptions import FatalError
+
+    for exc in group.exceptions:
+        if isinstance(exc, BaseExceptionGroup):
+            found = _first_fatal(exc)
+            if found is not None:
+                return found
+        elif isinstance(exc, FatalError):
+            return exc
+    return None
+
+
 def get_subinvoke(
     invoke_function: Callable,
     prehook: Prehook,
     config_stack: ConfigStack,
     parent_scope: dict[str, object] | None = None,
 ) -> Subinvoke:
-    """Build the ``invoke`` callable to bind into one agent's REPL."""
+    """Build the sub-invoke callable to bind into one agent's REPL.
+
+    ``ainvoke``, a coroutine function, when ``invoke_function`` is one (the async path);
+    ``invoke`` otherwise.
+    """
     # No ``include_invoke=False`` variant anymore. It existed to build a cap-leaf library that
     # kept the ``jaz.*`` helpers but dropped ``jaz.invoke`` (#635); once the helpers left the
     # namespace that variant had no members and always returned ``None``, and with the namespace
@@ -70,66 +187,10 @@ def get_subinvoke(
         get_config_stack,
     )
 
-    def invoke(
-        # Hooks — and, optionally, a single ConfigOverride — passed POSITIONALLY, exactly
-        # like the public jaz.invoke (#528). There is no positional `prompt` (#538) and no
-        # `return_type=`/`config_override=` keyword: the agent declares a return type with a
-        # positional `ReturnType(T)` hook and a local override with a positional
-        # `ConfigOverride(...)`, both extracted at runtime below. These hook classes are only
-        # reachable when the host passes them in as inputs; referenced by the bare name the
-        # host bound them under.
-        *local_config_hooks: Hook | ConfigOverride,
-        # Deliberately NO `label` typo-guard here: on this agent-facing
-        # surface `label` is an *ordinary input variable* — the caller means "put
-        # `label` in my sub-agent's input blocks and REPL namespace," so it
-        # correctly flows into `**inputs`. The plumbing label is a separate concept
-        # (the blackboard, seeded via MetaData); an agent that wants to *label* a
-        # sub-invoke passes a `MetaData(label=...)` hook positionally, kept distinct
-        # from the `label` input var. Guarding `label` here would wrongly reject a
-        # legitimate input name. (Design decision, #546.)
-        **inputs: object,
-    ) -> object:
-        # TODO: Remove `object` looseness once pyright gets better at this surface.
-        """Invoke a REPL-based sub-agent on arbitrary inputs.
-
-        The sub-agent writes code in a multi-turn REPL session, finishing by returning
-        the final result.
-
-        Your REPL was itself started by an `invoke` call, so an `invoke` call you make
-        constitutes a recursive sub-invoke.
-
-        Arguments:
-            *local_config_hooks: Zero or more hooks — and, optionally, a single
-                config-override object — passed as leading positional arguments.
-            **inputs: The objects to pass to the sub-invoke, as arbitrary keyword
-                arguments, e.g., ``invoke(task="...", data=data, tool=tool)``. Inputs
-                may include instructions for the sub-agent, tools (regular Python callables)
-                the sub-agent is allowed to call, and any other objects it needs access to.
-                Each keyword argument input binds as a variable in the sub-agent's REPL
-                under its keyword name and renders as its own description in the sub-agent's
-                prompt. By default, an input's rendered description is its ``str()``
-                representation, with the following exceptions: a class renders as its
-                docstring and public members; any other callable (a function, a method,
-                or an object with ``__call__``) as its signature and docstring; and an
-                object with no ``str()`` of its own usually renders as its class
-                docstring and public attributes.
-
-        Returns:
-            The return value from the sub-invoke's REPL session
-        """
-        # THE DOCSTRING ABOVE IS PROMPT TEXT. `BaseProtocol.get_subinvoke_description`
-        # introspects this closure and renders its signature and docstring into the system prompt
-        # verbatim, so an edit here is an edit to every agent's prompt -- including the
-        # input-rendering paragraph, whose wording is pinned by
-        # `test_invoke_docstring_body_reaches_the_prompt`.
-        #
-        # That paragraph deliberately understates what the renderer now does: #1481 taught
-        # the renderer to render a value that has its own `__repr__`, a module is now walked
-        # like a class, and this text still describes the older, simpler rule. The accurate statement lives on
-        # `_value_rendering.render_value`, which is API documentation and reaches no prompt. The cost of
-        # correcting it here is a prompt change for every published eval baseline, so the two are
-        # kept apart on purpose rather than by oversight.
-
+    def split_positional(
+        local_config_hooks: tuple[Hook | ConfigOverride, ...],
+        name: str,
+    ) -> tuple[ConfigOverride | None, list[Hook]]:
         # Split the positional args exactly like the public jaz.invoke: pull out the
         # (at most one) ConfigOverride, then resolve the return type from a positional
         # ReturnType(...) hook. There is no
@@ -140,26 +201,32 @@ def get_subinvoke(
         # is fully loaded by the time this closure runs, but a module-level import would
         # participate in the jaz.invoke -> jaz._subinvoke import cycle.
         #
-        # Done FIRST, ahead of every ContextVar re-base below. Both helpers raise on
+        # Both closures call this BEFORE entering `ancestor_context`. Both helpers raise on
         # agent-controllable input (`TypeError` on >1 ConfigOverride / >1 ReturnType), while
-        # each re-base sets a token that is only reset in the `finally` around
-        # `invoke_function`. Between a token set and that `try` there must therefore be no
+        # each re-base there sets a token that is only reset in its `finally`. Between a
+        # token set and that `try` there must therefore be no
         # raise path, or the token leaks — and these run on POOLED worker threads, so a
         # stranded `_current_prehook` would silently re-parent a later, unrelated top-level
         # invoke on the same thread (and, under a `RecursionLimit`, could refuse it against a
         # dead ancestor's depth). Neither helper reads a ContextVar, so hoisting them past
         # the re-bases is behavior-preserving. Measured before the hoist: a sub-invoke call
         # with two ConfigOverrides left the ancestor prehook stranded on the pool thread.
+        from jaz._invoke import _extract_config_override, _resolve_invoke_hooks
+
+        # `name` is the closure's own, so an error the agent reads names the function it called.
+        config_override, hooks_only = _extract_config_override(
+            local_config_hooks, name=name
+        )
+        return config_override, _resolve_invoke_hooks(hooks_only, name=name)
+
+    @contextmanager
+    def ancestor_context() -> Iterator[Prehook]:
+        """Re-base the ancestor context for one sub-invoke call; yields the prehook to run it under."""
         from jaz._invoke import (
-            _extract_config_override,
             _reset_current_prehook,
-            _resolve_invoke_hooks,
             _set_current_prehook,
             get_active_prehook,
         )
-
-        config_override, hooks_only = _extract_config_override(local_config_hooks)
-        resolved_hooks = _resolve_invoke_hooks(hooks_only)
 
         # Re-base the propagating config override stack across a raw worker-thread
         # boundary (#727). The `_config_stack` ContextVar doesn't propagate into a
@@ -270,6 +337,77 @@ def get_subinvoke(
         effective_prehook = get_active_prehook() or prehook
 
         try:
+            yield effective_prehook
+        finally:
+            if _prehook_token is not None:
+                _reset_current_prehook(_prehook_token)
+            if _hook_token is not None:
+                _reset_hook_context(_hook_token)
+            if _cfg_token is not None:
+                _reset_config_stack(_cfg_token)
+
+    def invoke(
+        # Hooks — and, optionally, a single ConfigOverride — passed POSITIONALLY, exactly
+        # like the public jaz.invoke (#528). There is no positional `prompt` (#538) and no
+        # `return_type=`/`config_override=` keyword: the agent declares a return type with a
+        # positional `ReturnType(T)` hook and a local override with a positional
+        # `ConfigOverride(...)`, both extracted at runtime below. These hook classes are only
+        # reachable when the host passes them in as inputs; referenced by the bare name the
+        # host bound them under.
+        *local_config_hooks: Hook | ConfigOverride,
+        # Deliberately NO `label` typo-guard here: on this agent-facing
+        # surface `label` is an *ordinary input variable* — the caller means "put
+        # `label` in my sub-agent's input blocks and REPL namespace," so it
+        # correctly flows into `**inputs`. The plumbing label is a separate concept
+        # (the blackboard, seeded via MetaData); an agent that wants to *label* a
+        # sub-invoke passes a `MetaData(label=...)` hook positionally, kept distinct
+        # from the `label` input var. Guarding `label` here would wrongly reject a
+        # legitimate input name. (Design decision, #546.)
+        **inputs: object,
+    ) -> object:
+        # TODO: Remove `object` looseness once pyright gets better at this surface.
+        """Invoke a REPL-based sub-agent on arbitrary inputs.
+
+        The sub-agent writes code in a multi-turn REPL session, finishing by returning
+        the final result.
+
+        Your REPL was itself started by an `invoke` call, so an `invoke` call you make
+        constitutes a recursive sub-invoke.
+
+        Arguments:
+            *local_config_hooks: Zero or more hooks — and, optionally, a single
+                config-override object — passed as leading positional arguments.
+            **inputs: The objects to pass to the sub-invoke, as arbitrary keyword
+                arguments, e.g., ``invoke(task="...", data=data, tool=tool)``. Inputs
+                may include instructions for the sub-agent, tools (regular Python callables)
+                the sub-agent is allowed to call, and any other objects it needs access to.
+                Each keyword argument input binds as a variable in the sub-agent's REPL
+                under its keyword name and renders as its own description in the sub-agent's
+                prompt. By default, an input's rendered description is its ``str()``
+                representation, with the following exceptions: a class renders as its
+                docstring and public members; any other callable (a function, a method,
+                or an object with ``__call__``) as its signature and docstring; and an
+                object with no ``str()`` of its own usually renders as its class
+                docstring and public attributes.
+
+        Returns:
+            The return value from the sub-invoke's REPL session
+        """
+        # THE DOCSTRING ABOVE IS PROMPT TEXT. `BaseProtocol.get_subinvoke_description`
+        # introspects this closure and renders its signature and docstring into the system prompt
+        # verbatim, so an edit here is an edit to every agent's prompt -- including the
+        # input-rendering paragraph, whose wording is pinned by
+        # `test_invoke_docstring_body_reaches_the_prompt`.
+        #
+        # That paragraph deliberately understates what the renderer now does: #1481 taught
+        # the renderer to render a value that has its own `__repr__`, a module is now walked
+        # like a class, and this text still describes the older, simpler rule. The accurate statement lives on
+        # `_value_rendering.render_value`, which is API documentation and reaches no prompt. The cost of
+        # correcting it here is a prompt change for every published eval baseline, so the two are
+        # kept apart on purpose rather than by oversight.
+
+        config_override, resolved_hooks = split_positional(local_config_hooks, "invoke")
+        with ancestor_context() as effective_prehook:
             return invoke_function(
                 local_hooks=resolved_hooks,
                 config_override=config_override,
@@ -280,14 +418,72 @@ def get_subinvoke(
                 parent_scope=parent_scope,
                 inputs=inputs,
             )
-        finally:
-            if _prehook_token is not None:
-                _reset_current_prehook(_prehook_token)
-            if _hook_token is not None:
-                _reset_hook_context(_hook_token)
-            if _cfg_token is not None:
-                _reset_config_stack(_cfg_token)
 
+    async def ainvoke(
+        *local_config_hooks: Hook | ConfigOverride,
+        **inputs: object,
+    ) -> object:
+        """Invoke a REPL-based sub-agent on arbitrary inputs, asynchronously.
+
+        The sub-agent writes code in a multi-turn REPL session, finishing by returning
+        the final result.
+
+        Your REPL was itself started by an `ainvoke` call, so an `ainvoke` call you make
+        constitutes a recursive sub-invoke.
+
+        `ainvoke` is a coroutine function, and your REPL supports top-level `await`: write
+        ``result = await ainvoke(task="...")``. Calling `ainvoke` without `await` does not
+        run the sub-invoke.
+
+        To run several sub-invokes concurrently, pass them to `gather`:
+        ``results = await gather(ainvoke(task=a), ainvoke(task=b))``.
+
+        Arguments:
+            *local_config_hooks: Zero or more hooks — and, optionally, a single
+                config-override object — passed as leading positional arguments.
+            **inputs: The objects to pass to the sub-invoke, as arbitrary keyword
+                arguments, e.g., ``ainvoke(task="...", data=data, tool=tool)``. Inputs
+                may include instructions for the sub-agent, tools (regular Python callables)
+                the sub-agent is allowed to call, and any other objects it needs access to.
+                Each keyword argument input binds as a variable in the sub-agent's REPL
+                under its keyword name and renders as its own description in the sub-agent's
+                prompt. By default, an input's rendered description is its ``str()``
+                representation, with the following exceptions: a class renders as its
+                docstring and public members; any other callable (a function, a method,
+                or an object with ``__call__``) as its signature and docstring; and an
+                object with no ``str()`` of its own usually renders as its class
+                docstring and public attributes.
+
+        Returns:
+            The return value from the sub-invoke's REPL session
+        """
+        # PROMPT TEXT, like `invoke`'s docstring above. The Arguments section repeats `invoke`'s
+        # with the name changed; `test_ainvoke_docstring_arguments_match_invoke` holds the two
+        # in step, since a fix to one alone would make the sync and async prompts disagree.
+        config_override, resolved_hooks = split_positional(
+            local_config_hooks, "ainvoke"
+        )
+        # The same re-base as `invoke`. The tokens it sets live in the context of the task
+        # awaiting this coroutine, and `gather` runs each sub-invoke in its own task, which
+        # starts with a copy of the current context
+        # (https://docs.python.org/3/library/asyncio-task.html#asyncio.create_task), so
+        # concurrent siblings cannot reset each other's.
+        with ancestor_context() as effective_prehook:
+            return await invoke_function(
+                local_hooks=resolved_hooks,
+                config_override=config_override,
+                prehook=effective_prehook,
+                parent_scope=parent_scope,
+                inputs=inputs,
+            )
+
+    # Which closure follows the root: under `jaz.ainvoke` the agent's REPL runs on the async
+    # path, so its sub-invoke is `ainvoke`, and every descendant's is too, since `_ainvoke`
+    # builds its children the same way. `invoke` is not bound beside it. The user's call
+    # (2026-11-24), taken over binding both: one primitive per path keeps the prompt to one
+    # tool, at the cost that an agent under `jaz.ainvoke` must `await` every sub-invoke.
+    # A forgotten `await` is not yet detected (#1911).
+    #
     # The agent-facing sub-invoke is a single full signature: the `invoke` closure itself —
     # `(*local_config_hooks, **inputs)`, the same positional hooks + ConfigOverride surface as
     # the public `jaz.invoke`. The agent declares a return type / validators / metadata with the
@@ -306,4 +502,4 @@ def get_subinvoke(
     # description.
     # TODO(#1223): under `restrict_invoke_args` the advertised positional-hook channel is one the
     # AST guard vetoes at runtime — make the rendered signature consistent with that guard.
-    return invoke
+    return ainvoke if inspect.iscoroutinefunction(invoke_function) else invoke

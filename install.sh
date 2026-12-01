@@ -13,10 +13,10 @@
 #      with no virtualenv to activate.
 #
 # Options (environment variables):
-#   JAZ_VERSION=0.2.0b2      install this release instead of the latest
+#   JAZ_VERSION=0.2.0        install this release instead of the latest
 #   JAZ_EXTRAS=copilot       install extras, comma-separated (e.g. "copilot,tracing")
 #   JAZ_SPEC=<requirement>   install this requirement verbatim, e.g. a local checkout or
-#                            "jaz-lang @ git+https://github.com/jaz-lang/jaz.git@v0.2.0b2"
+#                            "jaz-lang @ git+https://github.com/jaz-lang/jaz.git@v0.2.0"
 #   JAZ_PYTHON=3.14          the Python version to run jaz on; the console needs 3.14 or newer
 #   JAZ_INSTALL_DIR=<dir>    where the `jaz` command goes (default: ~/.local/bin)
 #   JAZ_NO_MODIFY_PATH=1     do not edit shell profiles to put `jaz` on PATH
