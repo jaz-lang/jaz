@@ -4,8 +4,9 @@
 ``**bold**`` and ``*italic*`` are shown as such, a code span and a fenced code block in the
 colour of Python, a heading in bold, a list item under a bullet, a block quote behind a bar, a
 link as its text with the address after it, and a table as a grid with its header in bold.
-The markers themselves are not shown. Lines are
-wrapped at word boundaries to the width given, so that a caller can indent them.
+The markers themselves are not shown. Lines are wrapped at word boundaries to the width given,
+so that a caller can indent them, and a line that opens with ``→`` wraps under the text after
+the arrow.
 
 Known limitations
 -----------------
@@ -158,7 +159,13 @@ def render(text: str, width: int) -> list[str]:
         else:
             indent = line[: len(line) - len(line.lstrip(" "))]
             lead: list[_Span] = [((), indent)] if indent else []
-            lines.extend(_wrapped(_inline(line[len(indent) :], ()), width, lead, lead))
+            rest = line[len(indent) :]
+            # A line that opens with an arrow, such as an answer under its prompt in a saved
+            # session's summary, wraps after the arrow, so the arrow stands out on its own.
+            # Executive call (user, 2026-11-30): chosen over writing the answer as a nested
+            # list item and over wrapping under the arrow.
+            hang = [((), indent + "  ")] if rest.startswith("→ ") else lead
+            lines.extend(_wrapped(_inline(rest, ()), width, lead, hang))
     return lines
 
 
@@ -230,10 +237,14 @@ def _cell_lines(spans: list[_Span], width: int) -> list[list[_Span]]:
     used = 0
     for styles, word in _words(spans):
         if word.isspace():
-            # Not at the start of a line; one that ends a line is not shown (`_paint`).
+            # Not at the start of a line. One that would end a line is not shown, and breaks
+            # it, so the word after it starts the next line rather than joining the one before.
             if used and used + len(word) < width:
                 lines[-1].append((styles, word))
                 used += len(word)
+            elif used:
+                lines.append([])
+                used = 0
             continue
         while word:
             cells = _columns([(styles, word)])

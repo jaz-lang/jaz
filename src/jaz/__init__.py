@@ -61,7 +61,7 @@ from ._scope import scope
 from ._sentinel import UNSET, UnsetType
 from ._template_loader import add_template_loader
 
-__version__ = "0.2.0b2"
+__version__ = "0.2.0b3"
 
 # The v1 public API — the documented, supported surface (API-surface review,
 # 2026-07-26). `__all__` is the single source of truth for several things at once:

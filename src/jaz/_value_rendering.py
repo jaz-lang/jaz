@@ -134,23 +134,39 @@ def render_value(value: object, bound_name: str | None = None) -> str:
         return _format_callable(bound_name, value)
     if isinstance(value, types.ModuleType):
         return _format_module(bound_name, value)
-    # A bare namespace is walked even though it defines `__repr__`, for the same reason the
-    # module branch above exists: `SimpleNamespace` is the stdlib's ANONYMOUS NAMESPACE type,
-    # with no domain meaning of its own beyond the names it carries, so the names ARE the
-    # description. A `dataclass`, an `argparse.Namespace` or an attrs class is not exempted
-    # and does not want to be — each is a domain type whose generated repr states its own
-    # values, which is a better description than a walk of its fields.
+    if not renders_as_str(value):
+        return _format_object(bound_name, value)
+    return str(value)
+
+
+def renders_as_str(value: object) -> bool:
+    """Whether :func:`render_value` shows ``value`` as its ``str()``, as it does data, rather
+    than describing it: true unless ``value`` is a class, a callable, a module, a
+    ``SimpleNamespace``, or an object whose type renders itself through neither ``__str__``
+    nor ``__repr__``."""
+    # `render_value`'s last branch is gated by this, and the clauses before
+    # `_has_own_rendering` repeat its earlier branches, so a branch added there belongs here
+    # too (`test_renders_as_str_says_whether_a_value_renders_as_its_str`). The console's
+    # `/vars` reads it to show data as a capped repr without rendering it whole.
+    #
+    # A bare namespace is walked even though it defines `__repr__`, for the same reason
+    # `render_value` has a module branch: `SimpleNamespace` is the stdlib's ANONYMOUS
+    # NAMESPACE type, with no domain meaning of its own beyond the names it carries, so the
+    # names ARE the description. A `dataclass`, an `argparse.Namespace` or an attrs class is
+    # not exempted and does not want to be — each is a domain type whose generated repr states
+    # its own values, which is a better description than a walk of its fields.
     #
     # (Unbounded recursion is a consequence, not the reason. `SimpleNamespace.__repr__`
     # nests without limit and spells leaves as `<function f at 0x104e85940>` — but so does
     # every generated repr, and those are left alone.)
     # `type(...) is`, not isinstance: a SUBCLASS may define its own `__repr__`, and then it
-    # does print itself and the argument below does not apply to it.
-    if type(value) is types.SimpleNamespace:
-        return _format_object(bound_name, value)
-    if not _has_own_rendering(value):
-        return _format_object(bound_name, value)
-    return str(value)
+    # does print itself and the argument above does not apply to it.
+    return not (
+        isinstance(value, type)
+        or callable(value)
+        or isinstance(value, types.ModuleType)
+        or type(value) is types.SimpleNamespace
+    ) and _has_own_rendering(value)
 
 
 def _own_name(value: object) -> str | None:

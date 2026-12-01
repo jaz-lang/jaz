@@ -426,6 +426,9 @@ _CHORD_WAIT = 0.2
 #: How long the status row says what was just done (a copy, a paste that could not be).
 _FLASH_SECONDS = 3.0
 
+#: How often the view is redrawn while the status row changes with the clock, in seconds.
+_TICK = 0.1
+
 #: Two releases of the button on one spot within this long are a double click.
 _DOUBLE_CLICK = 0.4
 
@@ -1034,6 +1037,9 @@ class _Reflowed:
     lead: int = 0
     #: Whether a blank row is above it: it is another kind of block than the one before.
     spaced: bool = False
+    #: Whether rows of it may be drawn in a box (``╭─╮``, ``│ … │``, ``╰─╯``), which a
+    #: selection then copies without (:func:`_unboxed`).
+    boxed: bool = False
 
     def render(self, width: int | None = None) -> str:
         return self.layout(
@@ -1158,6 +1164,26 @@ def _cut(text: str, start: int, end: int | None = None) -> str:
             kept.append(ch)
         column += get_cwidth(ch)
     return "".join(kept)
+
+
+def _unboxed(row: StyleAndTextTuples) -> tuple[StyleAndTextTuples, int]:
+    """``row`` as a selection reads it when it may be a row of a box, with the columns its
+    left edge takes: a top or bottom edge as no text, joined to the row above it, and a row
+    between them with its right edge and the space before it left out."""
+    # Executive call (user, 2026-11-29): a selection of the banner copies its text without
+    # the box, over copying the box's glyphs with it (as a terminal's own selection does in
+    # the plain console) and over the view drawing only a left edge, as a gutter.
+    # The left edge is given as a rail's columns are (`_View._rows`) rather than cut, so that
+    # a column of the row is still the column the mouse is at (`_View.word_at`) and the
+    # edge is gone before the indentation the selected rows share is measured
+    # (`_View.selected_text`); a selection that runs on past the box then copies its rows
+    # as deep as it would with no box.
+    text = _row_text(row)
+    if text[:1] in ("╭", "╰") and text.rstrip()[-1:] in ("╮", "╯"):
+        return _Continued(), 0
+    if not (text.startswith("│ ") and text.rstrip().endswith(" │")):
+        return row, 0
+    return _clipped(row, sum(map(get_cwidth, text.rstrip())) - 2)[:-1], 2
 
 
 def _indent(text: str) -> int:
@@ -1624,6 +1650,10 @@ class _View:
                 for at in range(max(first - start, 0), min(last + 1 - start, count)):
                     row = entry.rows[1][at]
                     mark = entry.mark(at) if isinstance(entry, StepsBlock) else None
+                    if isinstance(entry, _Reflowed) and entry.boxed:
+                        row, edge = _unboxed(row)
+                        rows.append((row, gutter + edge))
+                        continue
                     if mark is None:
                         rows.append((row, gutter))
                         continue
@@ -2129,6 +2159,15 @@ class _Stream(io.TextIOBase):
     def errors(self) -> str | None:  # type: ignore[override]
         return self._terminal.errors
 
+    @property
+    def columns(self) -> int:
+        """The columns a line written here has before it wraps: in the view, the terminal's
+        but the gutter before what came back; on the terminal, all but its last."""
+        columns = shutil.get_terminal_size().columns
+        if self._ui.suspended:
+            return columns - 1
+        return columns - len(_OUTPUT_INDENT)
+
     def isatty(self) -> bool:
         # What it writes to is drawn like a terminal's: colour codes are shown as colour.
         return True
@@ -2207,8 +2246,10 @@ class _TranscriptProgress(ConsoleProgress):
 class _FullscreenConsole(JazConsole):
     """The console of a full-screen session: lines come from the view."""
 
-    def __init__(self, ui: FullscreenUI, locals: dict[str, Any]) -> None:
-        super().__init__(locals=locals, mode="text")
+    def __init__(
+        self, ui: FullscreenUI, locals: dict[str, Any], *, save: bool = False
+    ) -> None:
+        super().__init__(locals=locals, mode="text", save=save)
         self._ui = ui
 
     def raw_input(self, prompt: str = "") -> str:
@@ -2252,7 +2293,7 @@ class _FullscreenConsole(JazConsole):
 _INTERRUPTED = "\nKeyboardInterrupt\n"
 
 #: The slash commands that neither prompt nor draw a menu, and so run in the view.
-_COMMANDS_IN_VIEW = frozenset({"steps", "copy", "clear", "exit"})
+_COMMANDS_IN_VIEW = frozenset({"vars", "steps", "copy", "clear", "exit"})
 
 
 class _Help:
@@ -2340,9 +2381,10 @@ class FullscreenUI:
         return _TranscriptProgress(self)
 
     # -- the session's side (its own thread) ----------------------------------
-    def run(self, namespace: dict[str, Any]) -> int:
-        """Run the interactive session in the view until it ends; return its exit status."""
-        console = self._console = _FullscreenConsole(self, namespace)
+    def run(self, namespace: dict[str, Any], *, save: bool = False) -> int:
+        """Run the interactive session in the view until it ends; return its exit status.
+        ``save`` saves the session (:class:`~jaz._console.JazConsole`)."""
+        console = self._console = _FullscreenConsole(self, namespace, save=save)
         with self._session(namespace):
             # Read here, on the session's thread, so the suggestions for `/` have the
             # user's skills and commands from the first line.
@@ -2362,13 +2404,14 @@ class FullscreenUI:
             # The header is part of the banner's entry and not something a line gave back.
             # The banner is the view's own entry, laid out again when the width changes.
             entry = _Reflowed(
-                lambda width: f"{header(width)}\n{_banner(width, styled=styled)}\n"
+                lambda width: f"{header(width)}\n{_banner(width, styled=styled)}\n",
+                boxed=True,
             )
             self.transcript.append(entry)
 
             def land() -> None:
-                # The view draws itself ten times a second (`refresh_interval`) and the
-                # header moves twice as often, so each frame asks for its own drawing.
+                # The view is not redrawn on a clock while a session waits at its prompt
+                # (`_tick`), so each frame asks for its own drawing.
                 length = _console_header.duration(landing, tagline)
                 while not settled.wait(_console_header.FRAME):
                     if time.monotonic() - began >= length:
@@ -2458,7 +2501,7 @@ class FullscreenUI:
             self.invalidate()
             _remember(waiting)
             return waiting
-        self.invalidate()
+        self._repaint()
         line = self._lines.get()
         if line is _EOF:
             raise EOFError
@@ -2479,6 +2522,48 @@ class FullscreenUI:
         app = self._app
         if app is not None and app.is_running:
             app.invalidate()
+
+    def _repaint(self) -> None:
+        """Have the view drawn again in full, over whatever the screen holds. Safe from any
+        thread."""
+        # Done each time the view waits for a line, which a queued pasted line skips. The view
+        # redraws only what changed since its last frame, so anything written to the terminal
+        # behind its back stays on the screen, and shifts what is drawn after it: a child
+        # process writing to the stderr it inherited left stray text and misplaced rows that
+        # `/vars` then drew among (observed: `subprocess.run('echo x >&2', shell=True)` in the
+        # Python mode, the screen read through pyte 0.8.2). Executive call (user, 2026-11-30):
+        # a full repaint after each run, over also sending what child processes write into
+        # the transcript, which would show their output but change how the view owns the
+        # terminal. Known limitation: what a child process writes is still not shown, and the
+        # damage stays until the view next waits for a line.
+        #
+        # Not `Renderer.clear`, which Ctrl-L calls (prompt_toolkit 3.0.52's `clear-screen`,
+        # `key_binding/bindings/named_commands.py:152`, bound in `basic.py:155`; read in the
+        # installed package): it leaves the alternate screen before erasing, so it wipes the
+        # screen the user had before `jaz` (observed: it writes `\x1b[?1049l` before
+        # `\x1b[2J`). The screen is erased and the cursor put at its corner by absolute
+        # moves, since the renderer's own `erase` moves it relative to where it last left it,
+        # which stray output has changed. Not flushed here, so that the erase goes out with
+        # the frame in the render's one write: flushed apart, the terminal would show a blank
+        # screen until the frame came.
+        app = self._app
+        loop = app.loop if app is not None else None
+        if app is None or loop is None or not app.is_running or self.suspended:
+            return
+
+        def repaint() -> None:
+            # A click before the next frame is drawn goes to the frame on the screen: `reset`
+            # empties the mouse handlers (`self.mouse_handlers = MouseHandlers()`, renderer.py
+            # line 396 in 3.0.52), which lost such a click (inferred from that line, after a CI
+            # run on 3.14 timed out waiting for a chip's copy just after a line ran).
+            handlers = app.renderer.mouse_handlers
+            app.renderer.reset(leave_alternate_screen=False)
+            app.renderer.mouse_handlers = handlers
+            app.output.erase_screen()
+            app.output.cursor_goto(0, 0)
+            app.invalidate()
+
+        loop.call_soon_threadsafe(repaint)
 
     @contextmanager
     def terminal(self, *, pause: bool = False) -> Iterator[None]:
@@ -2731,11 +2816,25 @@ class FullscreenUI:
             color_depth=ColorDepth.TRUE_COLOR if theme.active().truecolor else None,
             full_screen=True,
             mouse_support=True,
-            # The spinner in the status row.
-            refresh_interval=0.1,
+            # The view runs off the main thread, where prompt_toolkit takes no SIGWINCH and
+            # sees a resize only by polling the size, every half second unless set
+            # (https://github.com/prompt-toolkit/python-prompt-toolkit/blob/3.0.52/src/prompt_toolkit/application/application.py#L1211-L1231,
+            # #L1571-L1574, #L206). A poll redraws only when the size changed.
+            terminal_size_polling_interval=_TICK,
             input=self._input or create_input(sys.stdin),
             output=self._output or create_output(stdout=self.terminal_out),
         )
+
+        # The spinner in the status row, on a clock of the view's own rather than
+        # `refresh_interval`, which redraws whether anything changed or not
+        # (https://github.com/prompt-toolkit/python-prompt-toolkit/blob/3.0.52/src/prompt_toolkit/application/application.py#L545-L557):
+        # that kept a session idle at its prompt drawing ten times a second, at about 4% of a
+        # core (observed: a session left at its prompt for 10 s took 3.7% of a core before
+        # and 0.1% after, prompt_toolkit 3.0.52 on macOS).
+        def clock() -> None:
+            app.create_background_task(self._tick())
+
+        app.pre_run_callables.append(clock)
         # How long a lone Escape waits to be told from the start of a key's sequence, and
         # then from the first key of an Alt chord, which are half a second and a second
         # unless set
@@ -2745,6 +2844,25 @@ class FullscreenUI:
         app.ttimeoutlen = _ESCAPE_WAIT
         app.timeoutlen = _CHORD_WAIT
         return app
+
+    @property
+    def _animates(self) -> bool:
+        """Whether what the status row says changes with the clock: while a line runs (its
+        spinner, and that it runs once it has run `_BUSY_AFTER`), and while a flash shows."""
+        return not self._reading or time.monotonic() < self._flash[1]
+
+    async def _tick(self) -> None:
+        """Redraw the view every `_TICK` while the status row changes with the clock, and
+        once more after, so that the row is drawn as it stops."""
+        # Once more rather than for a `_TICK` past the end: ticks come later than `_TICK`
+        # apart by whatever held the loop, so a window that long can fall between two.
+        was = False
+        while True:
+            await asyncio.sleep(_TICK)
+            animates = self._animates
+            if animates or was:
+                self.invalidate()
+            was = animates
 
     def _status(self) -> StyleAndTextTuples:
         waiting = self.waiting

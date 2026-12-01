@@ -3,6 +3,28 @@
 All notable user-facing changes to JAZ. Versions follow the distribution on PyPI
 (`jaz-lang`); the import name is `jaz`.
 
+## 0.2.0b3 — 2026-12-01
+
+### Added
+
+**Console**
+
+- **A one-line standalone install**: see the README's "Standalone installation".
+- **Sessions are saved** to `~/.jaz/sessions` (`--no-save` skips it). `/load` or the agent
+  reads one back. An interactive session's agent is asked to check them for context, and a
+  script's or `-c`'s is told they are there. Sessions are not resumed.
+- **`/vars`** lists the session's variables.
+
+### Changed
+
+- **An idle full-screen view** no longer uses about 4% of a core.
+
+### Fixed
+
+- Menus with an over-wide entry no longer repeat, and table cells no longer join two words.
+- **The full-screen view is redrawn in full after each run**, so another process's writes no
+  longer leave it garbled. What that process wrote is still not shown.
+
 ## 0.2.0b2 — 2026-11-29
 
 ### Breaking changes

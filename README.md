@@ -26,6 +26,48 @@ JAZ provides a unified framework for creating agents that combine deterministic 
 
 ## Installation
 
+### Standalone installation: the `jaz` console
+
+One command installs the `jaz` console with everything it needs, on Linux, macOS or Windows,
+with no Python setup beforehand. The script installs [uv](https://docs.astral.sh/uv/) if it is
+missing, uv downloads Python 3.14 into an isolated environment for jaz, and the `jaz` command
+is placed in a local bin directory (`~/.local/bin`, or `%USERPROFILE%\.local\bin` on Windows)
+that the script adds to your `PATH`. There is no virtualenv to create or activate:
+
+```bash
+# Linux / macOS
+curl -LsSf https://raw.githubusercontent.com/jaz-lang/jaz/main/install.sh | sh
+```
+
+```powershell
+# Windows (PowerShell)
+powershell -ExecutionPolicy ByPass -c "irm https://raw.githubusercontent.com/jaz-lang/jaz/main/install.ps1 | iex"
+```
+
+Then open a new terminal and run `jaz`, from any directory. Re-running the script upgrades
+jaz; `uv tool uninstall jaz-lang` removes it. If you already have uv, the script amounts to
+`uv tool install jaz-lang --python 3.14` followed by `uv tool update-shell`.
+
+Environment variables customise the install:
+
+| Variable | Effect |
+|---|---|
+| `JAZ_VERSION` | install that release instead of the latest, e.g. `0.2.0b2` |
+| `JAZ_EXTRAS` | extras to install, comma-separated, e.g. `copilot,tracing` |
+| `JAZ_SPEC` | install this requirement verbatim, e.g. a git URL or a local checkout |
+| `JAZ_PYTHON` | the Python version to run jaz on: `3.14` (the default) or newer |
+| `JAZ_INSTALL_DIR` | where the `jaz` command goes (default `~/.local/bin`) |
+| `JAZ_NO_MODIFY_PATH=1` | do not edit shell profiles or `PATH` |
+
+For example: `curl -LsSf https://raw.githubusercontent.com/jaz-lang/jaz/main/install.sh | JAZ_EXTRAS=copilot sh`.
+
+The console runs in its own environment, so to use extra libraries (numpy, pandas, ...) in
+its Python session, add them to it: `uv tool install jaz-lang --python 3.14 --with numpy --with pandas`.
+
+### Library install
+
+To use JAZ as a library in your own project (Python ≥ 3.12):
+
 ```bash
 pip install jaz-lang
 ```
@@ -47,7 +89,7 @@ To pin a specific release, or to install one that has not reached PyPI, use the
 distribution repo and a release tag:
 
 ```bash
-pip install "jaz-lang @ git+https://github.com/jaz-lang/jaz.git@v0.2.0b2"
+pip install "jaz-lang @ git+https://github.com/jaz-lang/jaz.git@v0.2.0b3"
 ```
 
 ### API Keys
@@ -105,7 +147,8 @@ arguments are hooks (`ReturnType(int)`, a budget, …) and an optional `ConfigOv
 
 ## The `jaz` console
 
-Installing puts a `jaz` command on `PATH` (it needs Python ≥ 3.14 to run): an agent to
+Installing puts a `jaz` command on `PATH` (it needs Python ≥ 3.14 to run; the
+[standalone installation](#standalone-installation-the-jaz-console) sets that up for you): an agent to
 talk to, with a Python session behind it — variables persist, `_` holds the last result.
 Run `jaz`, then enter these lines at its prompt:
 
@@ -121,7 +164,8 @@ math.sqrt(n)
 ```
 
 A line is a prompt for the agent; `n: int <-` captures a typed result; `?n` shows what the
-agent sees for `n`. `!` switches to Python mode (the prompt turns from `>` to `>>>`), where
+agent sees for `n`, and `/vars` lists the session's variables, each with its type and a
+one-line description. `!` switches to Python mode (the prompt turns from `>` to `>>>`), where
 a line runs as Python until the next `!` switches back; alone on a line it only switches.
 The agent has the `jaz` module and a sandbox open to everything but the console's own
 directory, `~/.jaz`, so it can also answer questions about jaz. It cannot write anything
@@ -142,6 +186,16 @@ its next step, and any other line entered then runs when the turn ends; in the p
 console, Ctrl-C and a new prompt continue the same conversation. A conversation only
 grows, so each step of a long one costs more: `/clear` starts a new one and keeps your
 variables.
+
+Every session is saved to `~/.jaz/sessions`, one file per session: its prompts, the Python
+you ran, the agent's steps (its sub-agents' too) and its answers, as they happen. `jaz
+--no-save` saves nothing. A session is never resumed: each starts a new conversation with no
+variables, and an earlier one comes back as a variable. `/load` picks one from a menu (or
+`/load <id>`) and binds it to `prev`, then `prev2` and on; `?prev` shows its turns, and
+`prev.turns[3].steps[0].repl_output` reads one. The agent can list and load sessions too, and
+in an interactive session it is asked to look through them for context. What is saved is text: what a step printed, an
+error's message and an answer's `repr`, and none of the session's variables. Nothing is
+truncated or deleted.
 
 While a turn runs, each step the agent takes is shown as it happens. When a prompt
 turn ends in the interactive console, the steps contract to one line (`3 steps · 9.8s`)

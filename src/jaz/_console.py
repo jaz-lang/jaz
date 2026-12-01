@@ -49,6 +49,11 @@ Design principles (settled with the user)
   asks about each it finds that it has not asked about before, and ``/import`` asks again.
   They are read where they are each time a conversation starts, and their skills and
   commands are slash commands (:mod:`jaz._console_context`).
+- **Every session is saved, and none is resumed.** The ``jaz`` command saves each session it
+  runs to ``~/.jaz/sessions`` unless ``--no-save`` is given: its prompts, the Python the user
+  ran, the agent's steps (sub-invokes' included) and its answers. A session always starts a
+  new conversation in an empty namespace; an earlier one is loaded as a variable, by
+  ``/load`` or by the agent's own ``load_session`` (:mod:`jaz._console_sessions`).
 - **No hooks by default.** Bare ``jaz`` enables nothing that requires an external service
   (fixing the Jaeger footgun); tracing/logging/budgets are opt-in CLI flags.
 - **A session with no usable LLM starts with setup, not a traceback.** jaz ships with no
@@ -109,8 +114,12 @@ Typed line           Does
 ``/copy [N]``        Copy the last answer shown to the clipboard, or the ``N``\\ th last.
                      ``/copy code`` copies the code of the last turn's steps, and ``/copy
                      steps`` their code with what each showed under it.
+``/vars``            List the session's variables, each with its type and what it is,
+                     cut to one line (``?name`` shows one in full).
 ``/clear``           Start a new conversation with the agent. The session's variables
                      stay.
+``/load [id]``       Load a saved session as the variable ``prev`` (``prev2`` and on when
+                     it is taken), from a menu without ``id``.
 ``/exit``            End the session, as Ctrl-D does, and as ``exit`` or ``quit`` (with or
                      without ``()``) does when it is the whole of a line in text mode.
 ===================  ==================================================================
@@ -194,6 +203,10 @@ Known limitations (intentional, v1)
   ran stays in it, so each query costs more than the last, and a session long enough
   outgrows the model's context window, where its queries fail. ``/clear`` is the way
   out; nothing compacts a conversation.
+- **A saved session keeps text, not values.** What a step printed, an error's type and
+  message and an answer's ``repr`` are saved, and no variable is, so a session
+  cannot be resumed with its variables. Nothing in a session file is truncated, and no file
+  is ever deleted.
 - **No variable is protected from the agent.** It may rebind or delete any of them, and
   every name its steps assign stays in the session. ``{expr:name}`` binds ``name`` in the
   session too.
@@ -283,12 +296,14 @@ import getpass
 import importlib
 import inspect
 import io
+import itertools
 import json
 import logging
 import math
 import os
 import random
 import re
+import reprlib
 import shutil
 import subprocess
 import sys
@@ -298,7 +313,7 @@ import time
 import traceback
 import unicodedata
 import warnings
-from collections import deque
+from collections import Counter, OrderedDict, defaultdict, deque
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
@@ -322,10 +337,11 @@ from jaz.exceptions import (
 from jaz.hooks import Hook, ReturnType
 from jaz.hooks.effects import AddMessages
 
-from . import _console_context, _console_header
+from . import _console_context, _console_header, _console_sessions
 from . import _console_theme as theme
 from ._config import _authored_settings, _settings_for_block
 from ._console_markdown import render as _render_markdown
+from ._console_sessions import template_text as _template_text
 from ._instantiate import build_config
 from ._invoke import _thread_invoke
 from ._templates import normalize_inputs
@@ -335,7 +351,7 @@ from ._user_settings import (
     load_user_settings,
     settings_path,
 )
-from ._value_rendering import render_value
+from ._value_rendering import _first_paragraph, render_value, renders_as_str
 from .llm import LiteLLM, SGLangLLM
 from .llm._copilot import GitHubCopilotLLM
 from .llm._exceptions import CONSOLE_POINTER, REDIRECT_LOOP_HINT
@@ -376,10 +392,12 @@ def jprint(value: object) -> None:
 
     Backs the ``?expr`` inspect sugar. Note that ``?expr`` *evaluates* the expression
     first — ``?f`` shows the function, while ``?f(1)`` calls it and shows whatever it
-    returned.
+    returned. A saved console session's summary is Markdown, and on a styled terminal it is
+    shown rendered, as an answer is.
     """
-    # `?expr` mirrors the agent's view exactly, by calling the same renderer the prompt
-    # builder calls (closes #1368). It did not always: the renderer was private, so this
+    # `?expr` mirrors the agent's view exactly, apart from a saved session's summary, which a
+    # styled terminal shows rendered (below), by calling the same renderer the prompt builder
+    # calls (closes #1368). It did not always: the renderer was private, so this
     # rebuilt an approximation from public `inspect` and carried a "fidelity trade-off"
     # paragraph admitting that `?x` showed something OTHER than what the agent sees, for
     # exactly the values a user is most likely to be checking.
@@ -404,8 +422,16 @@ def jprint(value: object) -> None:
     # Formatted with `traceback.format_exception_only`, as `pdb` does, so an exception whose own
     # `__str__` raises prints `<exception str() failed>` instead of escaping from here. All of
     # its lines are joined, so `add_note` notes show too, where `pdb` keeps only the last line.
+    #
+    # A saved session's summary is the one value whose text is known to be Markdown, written
+    # so by `SavedSession.__str__`; any other string may be code, which rendering would
+    # restyle. What is piped or unstyled is printed as written, as an answer is.
     try:
-        print(render_value(value))
+        text = render_value(value)
+        if isinstance(value, _console_sessions.SavedSession) and _styled(sys.stdout):
+            room = max(_output_columns(), _ANSWER_MIN_WIDTH)
+            text = "\n".join(_render_markdown(text, room))
+        print(text)
     except Exception as exc:
         error = "".join(traceback.format_exception_only(exc)).rstrip("\n")
         print(f"<{type(value).__name__}: rendering failed — {error}>")
@@ -443,6 +469,16 @@ def jprint(value: object) -> None:
 #   still right and the variable is stale. Chosen over refusing such an assignment for the
 #   agent's code, which would guard a namespace the call above left unguarded, and over
 #   leaving it a documented limitation. Nothing enforces the sentence.
+# - 2026-11-29: the agent is given `list_sessions` and `load_session`, and asked in
+#   `_SAVED_SESSIONS` to look through the saved sessions, "because they might contain relevant
+#   context" ("you can modify agent user/system prompt to remind the agent to inspect all the
+#   console histories"). Read as: look through the list before the first request and load the
+#   sessions that bear on it, rather than load every one, which could be many and large (an
+#   interpretation, not the user's wording). Only an interactive session is asked to, and
+#   scripts and `-c` are told the functions are there ("Interactive only"): chosen over every
+#   run, where each conversation of a script would spend a step on it and depend on what
+#   happens to be saved on the machine. `jaz._console_sessions` has the rest of what was
+#   decided about saved sessions.
 #
 # Implementation choices, not decided by the user:
 #
@@ -479,6 +515,8 @@ _AGENT_ONLY = frozenset(
         "set_model",
         "model_choices",
         "write_jaz_file",
+        "list_sessions",
+        "load_session",
     }
 )
 
@@ -503,6 +541,30 @@ _CONSOLE_SESSION = (
     "instructions and the variables it needs, since a sub-invoke sees none of this session "
     "otherwise, and work from what it returns."
 )
+
+# Told with `_CONSOLE_SESSION` in an interactive session, and then whether this session is
+# saved, and as what.
+_SAVED_SESSIONS = (
+    "The user's console sessions are saved, and earlier ones may hold context for their "
+    "requests: before you start on the first request, look through them with "
+    "`list_sessions()` (the sessions run in this directory; "
+    "`list_sessions(all_directories=True)` for every directory's), and read the ones that "
+    "bear on a request with `load_session(id)`. A saved session's turns hold each prompt, "
+    "the Python the user ran before it, the agent's steps and its answer. None of their "
+    "variables are kept."
+)
+
+# What a script's or a one-shot's agent is told in its place.
+_SAVED_SESSIONS_LISTED = (
+    "The user's console sessions are saved: `list_sessions()` lists those run in this "
+    "directory (`list_sessions(all_directories=True)` every directory's), and "
+    "`load_session(id)` reads one, with each prompt, the Python the user ran, the agent's "
+    "steps and its answer."
+)
+
+_SESSION_SAVED_AS = "This session is saved too, as `{id}`, so the list includes it."
+
+_SESSION_NOT_SAVED = "This session is not saved."
 
 # Given in place of `console_instructions` or `console_skills` on the turn after `/import`
 # stopped using every one, since the ones given earlier are still in the conversation.
@@ -593,11 +655,28 @@ class _Session:
 
     Args:
         namespace: The console's namespace, which is the agent's REPL namespace too.
+        log: Where the session is saved, or ``None`` for a session that is not.
+        interactive: Whether it is an interactive session, not a script or a one-shot.
     """
 
-    def __init__(self, namespace: dict[str, Any]) -> None:
+    def __init__(
+        self,
+        namespace: dict[str, Any],
+        log: _console_sessions.SessionLog | None = None,
+        *,
+        interactive: bool = False,
+    ) -> None:
         self.namespace = namespace
+        #: Whether the session is an interactive one, not a script or a one-shot.
+        self.interactive = interactive
         self.thread = Thread()
+        #: Where the session is saved, or ``None``.
+        self.log = log
+        self._recorder = None if log is None else _console_sessions.SessionRecorder(log)
+        #: How many prompts the session has run, which numbers them in the log.
+        self.turns = 0
+        #: Which conversation the session is in: one more after each ``/clear``.
+        self.conversation = 0
         self._activity: list[str] = []
         self._activity_dropped = False
         # Said mid-turn and not yet read by the agent, and said too late for the turn. The
@@ -621,6 +700,29 @@ class _Session:
         self._activity.clear()
         self._activity_dropped = False
         self.given_context = {}
+        self.conversation += 1
+        self.record("clear")
+
+    # -- the saved session -------------------------------------------------------------
+    def record(self, kind: str, **fields: Any) -> None:
+        """Save a record of ``kind`` to the session's file, when it is saved."""
+        if self.log is not None:
+            self.log.write(kind, **fields)
+
+    @contextmanager
+    def recording(self, turn: int) -> Iterator[None]:
+        """Save the steps of turn ``turn``, its sub-invokes' included, for the block."""
+        if self._recorder is None:
+            yield
+            return
+        self._recorder.turn = turn
+        try:
+            # With `with`, not passed to the invoke, which would leave its sub-invokes out.
+            with self._recorder:
+                yield
+        finally:
+            assert self.log is not None
+            self.log.sync()
 
     # -- the user's instructions, skills and commands ---------------------------------
     @property
@@ -835,6 +937,8 @@ class _Steering(Hook):
         said = self._session.take_said()
         if not said:
             return []
+        for text in said:
+            self._session.record("said", turn=self._session.turns, text=text)
         # Persistent and appended, so that later queries start with this one's messages.
         return [
             AddMessages(
@@ -845,29 +949,6 @@ class _Steering(Hook):
                 persistent=True,
             )
         ]
-
-
-def _template_text(task: Any) -> str:
-    """Reconstruct the typed prompt text from the ``task`` t-string, ``{expr}`` markers
-    intact."""
-    # Duck-typed on the Template shape (strings/interpolations) rather than importing
-    # string.templatelib, which does not exist below 3.14 — this module must stay
-    # importable there. The `str(task)` arm covers a direct call with a plain string; the
-    # sigils always pass a t-string. `{{` escapes come back as the
-    # literal brace they mean (a display-only divergence from the typed line).
-    strings = getattr(task, "strings", None)
-    interpolations = getattr(task, "interpolations", None)
-    if strings is None or interpolations is None:
-        return str(task)
-    parts: list[str] = [strings[0]]
-    # strict=True: a Template guarantees len(strings) == len(interpolations) + 1, so a
-    # mismatch means a malformed stand-in and should fail loudly, not truncate silently.
-    for interp, following in zip(interpolations, strings[1:], strict=True):
-        conversion = f"!{interp.conversion}" if interp.conversion else ""
-        spec = f":{interp.format_spec}" if interp.format_spec else ""
-        parts.append("{" + interp.expression + conversion + spec + "}")
-        parts.append(following)
-    return "".join(parts)
 
 
 class _PromptInputError(ValueError):
@@ -899,8 +980,9 @@ def _bind_chat(session: _Session) -> Any:
     The returned callable runs an invoke that continues the thread, with the prompt as its
     ``task`` input. The first turn of a thread also gives the agent what the console tells
     and lends it for the session: ``console_session``, ``console_display`` where answers
-    are shown with their Markdown rendered, the ``jaz`` module and the settings functions
-    (:func:`_settings_tools`), and ``console_instructions`` and ``console_skills`` when the
+    are shown with their Markdown rendered, the ``jaz`` module, the settings functions
+    (:func:`_settings_tools`), ``list_sessions`` and ``load_session``, and
+    ``console_instructions`` and ``console_skills`` when the
     user keeps instructions or skills (:mod:`jaz._console_context`); those two come again
     on the turn after ``/import`` changes what is used. A turn that follows Python the user
     ran, or a turn that did not return, gives ``user_activity``, and a capture gives
@@ -911,6 +993,18 @@ def _bind_chat(session: _Session) -> Any:
 
     def chat(*hooks: Any, task: Any, _target: str | None = None) -> Any:
         thread = session.thread
+        # Saved before anything here can fail, so a prompt that fails on its way to the agent
+        # is in the file too, with why. One whose text could not be evaluated never gets here
+        # (`JazConsole._prompt_turn`), and is not saved.
+        session.turns += 1
+        turn = session.turns
+        session.record(
+            "prompt",
+            turn=turn,
+            conversation=session.conversation,
+            text=_template_text(task),
+            target=_target,
+        )
         _begin_progress_turns()
         try:
             # Worded here because the check below would describe this in terms of an
@@ -938,7 +1032,15 @@ def _bind_chat(session: _Session) -> Any:
             # since its last step, the request, and what holds for this turn.
             before: dict[str, Any] = {}
             if not thread.is_open:
-                before["console_session"] = _CONSOLE_SESSION
+                saved = (
+                    _SESSION_NOT_SAVED
+                    if session.log is None
+                    else _SESSION_SAVED_AS.format(id=session.log.id)
+                )
+                sessions = (
+                    _SAVED_SESSIONS if session.interactive else _SAVED_SESSIONS_LISTED
+                )
+                before["console_session"] = f"{_CONSOLE_SESSION}\n\n{sessions} {saved}"
                 # Said only where it is so: on a terminal that takes styles, which is where
                 # an answer's Markdown is rendered (`_show_answer`). What is piped or
                 # printed without styles is read as it was written, where Markdown's marks
@@ -973,7 +1075,12 @@ def _bind_chat(session: _Session) -> Any:
                     )
                 session.given_context = given
             if not thread.is_open:
-                before |= {"jaz": jaz, **_settings_tools(sys.stdout, sys.stderr)}
+                before |= {
+                    "jaz": jaz,
+                    **_settings_tools(sys.stdout, sys.stderr),
+                    "list_sessions": _console_sessions.list_sessions,
+                    "load_session": _console_sessions.load_session,
+                }
             activity = session.take_activity()
             if activity is not None:
                 before["user_activity"] = activity
@@ -996,6 +1103,7 @@ def _bind_chat(session: _Session) -> Any:
                         protocol=_widened_protocol(_authored_settings()["protocol"]),
                     ),
                     session.agent_builtins(),
+                    session.recording(turn),
                 ):
                     result = _thread_invoke(
                         thread,
@@ -1033,6 +1141,15 @@ def _bind_chat(session: _Session) -> Any:
                 # taken after this would wait for a turn that is not running. What a turn
                 # that returned left unread is the next prompt.
                 session.leave_unheard(session.end_turn())
+        except BaseException as exc:
+            # The message alone for a prompt the input checks refused, as `_guarded` shows it.
+            error = (
+                str(exc)
+                if isinstance(exc, _PromptInputError)
+                else _console_sessions.error_text(exc)
+            )
+            session.record("turn_failed", turn=turn, error=error)
+            raise
         finally:
             # Here, before the answer or the error is printed, so either lands below the
             # summary line and nothing of the turn's own is cleared with the steps.
@@ -2910,6 +3027,11 @@ class JazConsole(code.InteractiveConsole):
     script or a one-shot, which have no modes: ``%`` is the prompt's sigil there, and a
     script's line is Python unless it is a sigil line (a one-shot's is a prompt).
 
+    ``save`` saves the session to ``~/.jaz/sessions`` (:mod:`jaz._console_sessions`): its
+    prompts, the Python that ran, the agent's steps and its answers. The ``jaz`` command
+    saves every session it runs unless ``--no-save`` is given; a console built directly
+    saves nothing unless asked.
+
     ``errored`` tracks whether any line raised (set via the ``showtraceback`` /
     ``showsyntaxerror`` overrides). It exists so the *script* runner can fail fast like
     ``python file.py``; the interactive loop ignores it and stays shell-forgiving.
@@ -2942,6 +3064,7 @@ class JazConsole(code.InteractiveConsole):
         filename: str = "<stdin>",
         *,
         mode: str | None = None,
+        save: bool = False,
     ) -> None:
         # filename defaults to "<stdin>", overriding InteractiveConsole's own "<console>", so
         # every error this console prints — genuine SyntaxError, runtime traceback, and the
@@ -2958,7 +3081,17 @@ class JazConsole(code.InteractiveConsole):
         # compiled expression, so a file-absolute offset isn't recoverable here. Pre-existing
         # (the "<stdin>" path already showed line 1); the filename is the recoverable half.
         super().__init__(locals=locals, filename=filename)
-        self.session = _Session(self.locals)
+        log = None
+        if save:
+            # A session's mode is set for an interactive one only, and `-c` names its source
+            # "<string>" (`_run_oneshot`).
+            if mode is not None:
+                log = _console_sessions.SessionLog("interactive")
+            elif filename == "<string>":
+                log = _console_sessions.SessionLog("command")
+            else:
+                log = _console_sessions.SessionLog("script", filename)
+        self.session = _Session(self.locals, log, interactive=mode is not None)
         self.mode = mode
         # The Python statement being run, as it was typed (`runsource`).
         self._source: str | None = None
@@ -3030,6 +3163,7 @@ class JazConsole(code.InteractiveConsole):
             tee_out.stop_copying()
             tee_err.stop_copying()
             self.session.note_python(source, printed.getvalue())
+            self.session.record("python", source=source, output=printed.getvalue())
 
     @property
     def continues(self) -> str | None:
@@ -3789,7 +3923,11 @@ def _arrow_menu(heading: str, options: Sequence[str]) -> int:
         out = sys.stdout
         if rewind:
             out.write(f"\x1b[{len(options)}A")
+        # Each entry is cut to one line, since the rewind above moves up one line per entry:
+        # an entry the terminal wrapped would leave the menu's top line behind at every redraw.
+        room = max(_output_columns() - 4, 1)
         for index, option in enumerate(options):
+            option = _fitted(option, room)
             if index == selected:
                 out.write(f"\r\x1b[2K  {theme.paint('mark', f'❯ {option}')}\n")
             else:
@@ -4030,7 +4168,9 @@ def _copilot_model_menu() -> tuple[str, ...]:
 #   copilot`, because listing them starts the Copilot runtime. Any other session reaches them by
 #   typing `copilot:<id>` or by logging in to Copilot.
 
-_COMMAND_LIST = "/login, /logout, /model, /import, /steps, /copy, /clear or /exit"
+_COMMAND_LIST = (
+    "/login, /logout, /model, /import, /vars, /steps, /copy, /clear, /load or /exit"
+)
 
 #: What a user may type for Copilot at /login or /logout.
 _COPILOT_ALIASES = frozenset({_COPILOT_CHOICE, "copilot"})
@@ -4683,6 +4823,304 @@ def _clear(session: _Session | None, argument: str | None) -> None:
     _confirm("Started a new conversation. The session's variables are kept.")
 
 
+class _CappedRepr(reprlib.Repr):
+    """The repr ``/vars`` shows data by: :class:`reprlib.Repr`, which reads only the first
+    items of a built-in container or string, made to read them in their own order, and to
+    do the same for ``bytes``, a dict view, a ``Counter``, ``OrderedDict``, ``defaultdict``
+    or ``deque``, and a subclass of any of them whose repr is the one it inherits."""
+
+    # reprlib caps a value only when its exact type has a `repr_<type name>`, and builds any
+    # other value's whole `repr()` before cutting it to `maxother`
+    # (https://github.com/python/cpython/blob/v3.14.7/Lib/reprlib.py#L73-L91,
+    # https://github.com/python/cpython/blob/v3.14.7/Lib/reprlib.py#L206-L217); and it sorts
+    # a whole dict or set before reading its first items
+    # (https://github.com/python/cpython/blob/v3.14.7/Lib/reprlib.py#L140-L172). So a
+    # `defaultdict` of ten million items took 0.76 s and a set of five million floats 1.29 s
+    # (observed: `_variable_summary` on each, CPython 3.14.7), and `{'b': 1, 'a': 2}` showed
+    # as `{'a': 2, 'b': 1}`.
+    #
+    # Capped in the shape the value's own repr has, chosen by the class that defines it
+    # (`_REPR_SHAPES`). A repr written anywhere else, a namedtuple's included, is the
+    # value's author's, and is built whole as reprlib builds it, so a value with one that
+    # holds a long container costs that container's whole repr.
+
+    def repr1(self, x: Any, level: int) -> str:
+        if isinstance(x, _DICT_VIEWS):
+            return (
+                f"{type(x).__name__}([{self._joined(x, len(x), self.maxlist, level)}])"
+            )
+        definer = next(c for c in type(x).__mro__ if "__repr__" in vars(c))
+        if definer in (str, bytes, bytearray):
+            if type(x) is not str and len(x) > self.maxstring:
+                # A slice of a subclass is of the base, so a `bytearray`'s is named here.
+                head = x[: self.maxstring]
+                if definer is bytearray:
+                    shown = builtins.repr(bytes(head))
+                    return f"{type(x).__name__}({shown}{self.fillvalue})"
+                return f"{builtins.repr(head)}{self.fillvalue}"
+        elif type(x) not in _REPRLIB_TYPES:
+            shape = _REPR_SHAPES.get(definer)
+            if shape is not None:
+                # An empty one's own repr is short, and says it is empty as that type does.
+                if not len(x):
+                    return builtins.repr(x)
+                bare = getattr(self, f"repr_{shape}")(x, level)
+                if definer in (list, tuple, dict):
+                    return bare
+                if definer is defaultdict:
+                    factory = self.repr1(x.default_factory, level - 1)
+                    return f"{type(x).__name__}({factory}, {bare})"
+                if definer is deque and x.maxlen is not None:
+                    return f"{type(x).__name__}({bare}, maxlen={x.maxlen})"
+                return f"{type(x).__name__}({bare})"
+        return super().repr1(x, level)
+
+    def repr_dict(self, x: Any, level: int) -> str:
+        if not x:
+            return "{}"
+        items: Iterable[Any] = x.items()
+        if isinstance(x, Counter):
+            # As a Counter's own repr does when its counts cannot be ordered
+            # (https://github.com/python/cpython/blob/v3.14.7/Lib/collections/__init__.py#L756-L764).
+            try:
+                items = x.most_common(self.maxdict)
+            except TypeError:
+                pass
+        joined = self._joined(items, len(x), self.maxdict, level, self._pair)
+        return f"{{{joined}}}"
+
+    def repr_set(self, x: Any, level: int) -> str:
+        if not x:
+            return "set()"
+        return f"{{{self._joined(x, len(x), self.maxset, level)}}}"
+
+    def repr_frozenset(self, x: Any, level: int) -> str:
+        if not x:
+            return "frozenset()"
+        return f"frozenset({self.repr_set(x, level)})"
+
+    def _joined(
+        self,
+        items: Iterable[Any],
+        count: int,
+        limit: int,
+        level: int,
+        show: Callable[[Any, int], str] | None = None,
+    ) -> str:
+        """The first ``limit`` of ``items``, in the order they come, each shown by
+        ``show`` (``repr1`` by default), then ``fillvalue`` when ``count`` is more."""
+        if level <= 0:
+            return self.fillvalue
+        show = show or self.repr1
+        pieces = [show(item, level - 1) for item in itertools.islice(items, limit)]
+        return ", ".join(pieces + [self.fillvalue] * (count > limit))
+
+    def _pair(self, item: tuple[Any, Any], level: int) -> str:
+        key, value = item
+        return f"{self.repr1(key, level)}: {self.repr1(value, level)}"
+
+
+#: The types reprlib shows through a method named for them, which with ``_CappedRepr``'s
+#: own for a dict and a set gives the shape their repr has.
+_REPRLIB_TYPES = (list, tuple, dict, set, frozenset)
+
+#: How a value is capped whose repr is defined by one of these classes: by the method
+#: that shows the items in its brackets. Each but ``list``, ``tuple`` and ``dict`` puts the
+#: value's type's name before them, as its repr does; ``defaultdict`` adds its factory, and
+#: ``deque`` its ``maxlen`` when it has one.
+_REPR_SHAPES: dict[type, str] = {
+    list: "list",
+    tuple: "tuple",
+    dict: "dict",
+    set: "set",
+    frozenset: "set",
+    deque: "list",
+    Counter: "dict",
+    OrderedDict: "dict",
+    defaultdict: "dict",
+}
+_DICT_VIEWS = (type({}.keys()), type({}.values()), type({}.items()))
+
+#: How much of a value ``/vars`` reads before cutting its row to the terminal's width.
+_VARS_REPR = _CappedRepr(maxlevel=2, maxlist=10, maxtuple=10, maxdict=6, maxset=6)
+_VARS_REPR.maxstring = _VARS_REPR.maxother = _VARS_REPR.maxlong = 400
+
+#: The widest the columns of names and of types in ``/vars`` grow.
+_VARS_COLUMN = 24
+
+
+def _variable_summary(value: object, name: str) -> str:
+    """What ``/vars`` says of ``value`` on one line: data as its repr, anything else as
+    the first paragraph of what ``?name`` shows."""
+    # Data is not rendered as `?` renders it, by its whole `str()`, because a row keeps one
+    # line of it and the whole can be enormous: a list of ten million ints renders as 88 MB
+    # in 1.6 s (observed: `render_value(list(range(10**7)))`, CPython 3.14.7), and `/vars`
+    # would do that for every such variable each time it is typed. A repr is also the
+    # clearer line, since it quotes a string and spells its line breaks.
+    try:
+        if renders_as_str(value):
+            text = _VARS_REPR.repr(value)
+        else:
+            text = _first_paragraph(render_value(value, name))
+    except Exception as exc:
+        error = traceback.format_exception_only(exc)[-1].strip()
+        text = f"<rendering failed — {error}>"
+    # Only line breaks, with the indent around them: a run of spaces inside a value is
+    # part of it.
+    return re.sub(r"[ \t]*[\r\n\f\v]+[ \t]*", " ", text.strip()).replace("\t", " ")
+
+
+def _text_columns(text: str) -> int:
+    """The terminal columns ``text`` takes."""
+    return sum(map(_char_columns, text))
+
+
+def _padded(text: str, columns: int) -> str:
+    """``text`` with spaces after it to take ``columns`` terminal columns."""
+    return text + " " * (columns - _text_columns(text))
+
+
+def _fitted(text: str, columns: int) -> str:
+    """``text`` cut to ``columns`` terminal columns, with a ``…`` where it was cut."""
+    # A character followed by U+FE0F, which asks for it drawn as an emoji, is counted as two
+    # columns, unlike in `_char_columns`, since a cut line that comes out wider than the
+    # terminal wraps: wcwidth 0.6.0's `wcswidth` gives `⚠️` and `❤️` two, where `_char_columns`
+    # gives one (observed). A flag cut in half still comes out a column wide. Executive call (user, 2026-11-30): counted as
+    # two, over turning off the terminal's wrapping while a menu is drawn and over only
+    # documenting the limit.
+    widths = [
+        1
+        if ch == "\ufe0f" and at and _char_columns(text[at - 1]) == 1
+        else _char_columns(ch)
+        for at, ch in enumerate(text)
+    ]
+    if sum(widths) <= columns:
+        return text
+    kept, used = [], 0
+    for ch, width in zip(text, widths, strict=True):
+        used += width
+        if used > columns - 1:
+            break
+        kept.append(ch)
+    return "".join(kept) + "…"
+
+
+def _output_columns() -> int:
+    """The columns a printed line has before it wraps: the full-screen view's room after its
+    gutter, or the terminal's width but its last column."""
+    room = getattr(sys.stdout, "columns", None)
+    return room if isinstance(room, int) else shutil.get_terminal_size().columns - 1
+
+
+def _vars(session: _Session | None, argument: str | None) -> None:
+    """``/vars``: list the session's variables, the user's and the agent's, each with its
+    type and what it is on one line. A name that starts with ``_`` is not listed."""
+    if argument is not None:
+        raise _CommandError(
+            "/vars takes no argument — ?name shows one variable in full."
+        )
+    if session is None:
+        raise _CommandError("/vars: there is no session here to list.")
+    # Implementation choices, not decided by the user: rows sorted by name, as `dir()` sorts
+    # them ("The resulting list is sorted alphabetically",
+    # https://docs.python.org/3/library/functions.html#dir); the columns of names and types
+    # no wider than `_VARS_COLUMN`, past which a row goes out of line rather than every row
+    # losing the room; and a summary cut to the terminal however little room it has left, so
+    # that no row wraps unless its name and type alone are wider than the terminal. A name
+    # that is not an identifier, which only `globals()[...]` can bind, is left out, as
+    # `?name` cannot reach it either.
+    names = sorted(
+        name
+        for name in session.namespace
+        if isinstance(name, str) and name.isidentifier() and not name.startswith("_")
+    )
+    if not names:
+        print("No variables in this session yet.")
+        return
+    kinds = {name: type(session.namespace[name]).__name__ for name in names}
+    name_width = min(max(map(_text_columns, names)), _VARS_COLUMN)
+    type_width = min(max(map(_text_columns, kinds.values())), _VARS_COLUMN)
+    columns = _output_columns()
+    styled = _styled(sys.stdout)
+    for name in names:
+        name_cell = _padded(name, name_width)
+        kind_cell = _padded(kinds[name], type_width)
+        lead = _text_columns(name_cell) + _text_columns(kind_cell) + 4
+        summary = _fitted(
+            _variable_summary(session.namespace[name], name), max(columns - lead, 1)
+        )
+        print(f"{name_cell}  {_muted(kind_cell) if styled else kind_cell}  {summary}")
+
+
+# How many saved sessions the `/load` menu offers; one not on it is loaded by its id.
+_LOAD_MENU_SIZE = 15
+
+# What `/load` binds a session to: the first of `prev`, `prev2`, `prev3`, ... not taken.
+_LOAD_NAME = "prev"
+
+
+def _load(session: _Session | None, argument: str | None) -> None:
+    """``/load [id]``: load a saved session into a variable (:mod:`jaz._console_sessions`),
+    ``prev``, or ``prev2`` and on when that is taken. Without ``id`` it offers a menu of the
+    latest sessions, those run in this directory first."""
+    # Executive call (user, 2026-11-29): a loaded session is a variable, read by the user and
+    # the agent as any other, and loading one never resumes it; "there should be load picker".
+    # Implementation choices, not decided by the user: the `prev` names, chosen over asking
+    # for one each time, since the user can rebind it in Python; and telling the agent what was
+    # bound, as it is told of the Python the user ran, with no summary of what it holds.
+    if session is None:
+        raise _CommandError("/load: there is no session here to load into.")
+    current = session.log.id if session.log is not None else None
+    if argument is None:
+        _require_terminal(
+            "/load",
+            "name the session, e.g. /load 20261129-1402 (each file in "
+            f"{_shown_to_user(_console_sessions.sessions_dir())} is named by its id)",
+        )
+        found = [
+            info
+            for info in _console_sessions.list_sessions(all_directories=True)
+            if info.id != current
+        ]
+        if not found:
+            raise _CommandError("/load: there are no saved sessions yet.")
+        cwd = os.getcwd()
+        here = [info for info in found if info.cwd == cwd]
+        offered = [*here, *(info for info in found if info.cwd != cwd)][
+            :_LOAD_MENU_SIZE
+        ]
+        if len(found) > len(offered):
+            print(
+                f"The latest {len(offered)} of {len(found)} saved sessions, this "
+                "directory's first; type an id at 'other' for another."
+            )
+        rows = [str(info) for info in offered]
+        try:
+            chosen = _choose("Load which session?", rows, "Session id: ")
+        except (KeyboardInterrupt, EOFError):
+            print("\n/load cancelled — nothing was loaded.", file=sys.stderr)
+            return
+        argument = offered[rows.index(chosen)].id if chosen in rows else chosen
+    try:
+        saved = _console_sessions.load_session(argument)
+    except (LookupError, ValueError, OSError) as exc:
+        raise _CommandError(f"/load: {exc}") from exc
+    name, number = _LOAD_NAME, 1
+    while name in session.namespace:
+        number += 1
+        name = f"{_LOAD_NAME}{number}"
+    session.namespace[name] = saved
+    session.record("load", session=saved.id, name=name)
+    session.note(
+        f"[The user ran /load, which bound `{name}` to the saved console session {saved.id}.]"
+    )
+    _confirm(
+        f"Loaded session {saved.id} ({_console_sessions.turn_count(len(saved.turns))}) "
+        f"as `{name}`. "
+        f"?{name} shows what the agent sees of it."
+    )
+
+
 def _shown_to_user(path: Any) -> str:
     """``path`` as the console shows it: relative to the working directory, or under ``~``."""
     for base, prefix in ((Path.cwd(), ""), (_console_context._home(), "~/")):
@@ -4829,7 +5267,12 @@ _COMMANDS: dict[str, Any] = {
 }
 
 #: The commands that act on the console's session, which they are handed first.
-_SESSION_COMMANDS: dict[str, Any] = {"clear": _clear, "import": _import}
+_SESSION_COMMANDS: dict[str, Any] = {
+    "clear": _clear,
+    "import": _import,
+    "vars": _vars,
+    "load": _load,
+}
 
 #: What each slash command does, in the few words a suggestion has room for.
 _COMMAND_HELP: dict[str, str] = {
@@ -4837,9 +5280,11 @@ _COMMAND_HELP: dict[str, str] = {
     "logout": "remove a provider's stored key",
     "model": "switch the session's model",
     "import": "use instructions and skills of other coding agents",
+    "vars": "list the session's variables",
     "steps": "show the last turn's steps again",
     "copy": "copy the last answer, or the last turn's steps",
     "clear": "start a new conversation, keeping the variables",
+    "load": "load a saved session as a variable",
     "exit": "end the session",
 }
 
@@ -4891,8 +5336,9 @@ def _command_suggestions(
 
 def _run_command(text: str, session: _Session | None = None) -> None:
     """Run one ``/command args`` line — ``/login [provider]``, ``/logout [provider]``,
-    ``/model [id]``, ``/steps``, ``/copy [N]``, ``/clear`` or ``/exit``. Backs the ``/``
-    sigil. ``session`` is the console's, which ``/clear`` acts on.
+    ``/model [id]``, ``/import``, ``/vars``, ``/steps``, ``/copy [N]``, ``/clear``,
+    ``/load [id]`` or ``/exit``. Backs the ``/`` sigil. ``session`` is the console's, which
+    the commands in ``_SESSION_COMMANDS`` act on.
 
     Raises:
         _CommandError: the command is unknown or could not do what was asked; the console
@@ -5128,7 +5574,7 @@ def _is_path_like_command(text: str) -> bool:
     return bool(words) and "/" in words[0]
 
 
-def _run_oneshot(text: str, namespace: dict[str, Any]) -> int:
+def _run_oneshot(text: str, namespace: dict[str, Any], *, save: bool = False) -> int:
     """Run a single turn (``-c PROMPT``) and exit.
 
     A sigil line runs like an interactive line; any other text is treated as a
@@ -5155,7 +5601,7 @@ def _run_oneshot(text: str, namespace: dict[str, Any]) -> int:
     # Python, so a path is never a prompt there.
     # filename="<string>" to match `python -c`, so a traceback from a one-shot turn names its
     # source the way a plain `python -c` would (#713 review).
-    console = JazConsole(locals=namespace, filename="<string>")
+    console = JazConsole(locals=namespace, filename="<string>", save=save)
     parsed = None if _is_path_like_command(text) else _parse_sigil(text)
     if parsed is None:
         console._run_prompt(text.strip(), None, None)
@@ -5171,7 +5617,11 @@ def _run_oneshot(text: str, namespace: dict[str, Any]) -> int:
 
 
 def _run_script_source(
-    contents: str, namespace: dict[str, Any], filename: str = "<stdin>"
+    contents: str,
+    namespace: dict[str, Any],
+    filename: str = "<stdin>",
+    *,
+    save: bool = False,
 ) -> int:
     """Feed multi-line *script* text through the console preprocessor line-by-line, then flush.
 
@@ -5203,7 +5653,7 @@ def _run_script_source(
     end — was considered and rejected: running lines *after* a failed one is exactly the
     surprise (acting on a half-broken state) that ``python file.py`` avoids by stopping.
     """
-    console = JazConsole(locals=namespace, filename=filename)
+    console = JazConsole(locals=namespace, filename=filename, save=save)
     for line in contents.splitlines():
         console.push(line)
         if console.errored:
@@ -5217,7 +5667,7 @@ def _run_script_source(
     return 1 if console.errored else 0
 
 
-def _run_file(path: str, namespace: dict[str, Any]) -> int:
+def _run_file(path: str, namespace: dict[str, Any], *, save: bool = False) -> int:
     """Execute a script file line-by-line through the console preprocessor, then exit.
 
     Lets a ``.jaz`` script use the sigil sugar; plain-Python lines run as usual. Multi-line
@@ -5232,11 +5682,14 @@ def _run_file(path: str, namespace: dict[str, Any]) -> int:
         return 1
     # Pass `path` as the traceback filename (as typed on the command line, like `python
     # file.py`) so a file error names the file, not the piped-stdin default "<stdin>".
-    return _run_script_source(contents, namespace, filename=path)
+    return _run_script_source(contents, namespace, filename=path, save=save)
 
 
 def _interactive(
-    namespace: dict[str, Any], fullscreen: FullscreenUI | None = None
+    namespace: dict[str, Any],
+    fullscreen: FullscreenUI | None = None,
+    *,
+    save: bool = False,
 ) -> int:
     """Print the banner, wire up readline history/completion, and enter the console:
     ``fullscreen``'s, when the session is full-screen."""
@@ -5306,9 +5759,9 @@ def _interactive(
         pass
 
     if fullscreen is not None:
-        return fullscreen.run(namespace)
+        return fullscreen.run(namespace, save=save)
     banner = _banner(shutil.get_terminal_size().columns, styled=_styled(sys.stdout))
-    JazConsole(locals=namespace, mode="text").interact(
+    JazConsole(locals=namespace, mode="text", save=save).interact(
         banner=banner, exitmsg="Goodbye!"
     )
     return 0
@@ -5328,6 +5781,11 @@ def _interactive(
 # scrolling and text selection, which users usually know already and which cluttered the
 # block.
 #
+# Executive call (user, 2026-11-29): `/vars` has a row ("vars should be part of help panel at
+# start"), and the block is drawn in a box ("box/highlight or some kind of UI element around
+# it to make it clearer"); how the box is drawn is in `_banner`. Executive call (user,
+# 2026-11-30): `/load` has one too ("help panel should mention load").
+#
 # Executive call (user, 2026-11-26): the rows that use `{doc}` stay with no row that
 # defines it ("Leave as is"), over a row that assigns `doc` and over a hint under the
 # `NameError` a fresh session gives for them.
@@ -5335,15 +5793,19 @@ def _interactive(
 # The first row is a question as a user would type it, with no variable, since what beta
 # testers typed first was one ("why jaz invoke works?", 2026-11-25) and asked that the
 # opening "show a longer example for the chat usecase". The rows are kept short enough to
-# stand beside what they do on a terminal 80 columns wide
-# (`test_the_banner_puts_each_command_beside_what_it_does_where_they_fit`).
+# stand beside what they do inside the box on a terminal 80 columns wide
+# (`test_the_banner_puts_each_command_beside_what_it_does_where_they_fit`), which is why the
+# `!` row says "a line is Python" rather than "a line runs as Python" (implementation choice,
+# not decided by the user).
 _BANNER_ROWS: tuple[tuple[str, str] | None, ...] = (
     ("what does jaz.invoke return?", "a line is a prompt for the agent"),
     ("summarize {doc} in two lines", "{braces} show the agent a variable"),
     ("n: int <- how long is {doc}?", "capture a typed result"),
     ("?doc", "show what the agent sees for `doc`"),
-    ("!", "Python mode: a line runs as Python (! returns)"),
+    ("!", "Python mode: a line is Python (! returns)"),
     None,
+    ("/vars", "list the session's variables"),
+    ("/load", "load a saved session as a variable"),
     ("/login  /logout  /model", "manage API keys and the model"),
 )
 
@@ -5356,10 +5818,17 @@ def _banner(columns: int, *, styled: bool) -> str:
     # description broke mid-word under its command. So above `_ANSWER_MIN_WIDTH` columns
     # nothing here is left to the terminal to wrap, and what is typed is coloured as it is
     # when typed, apart from what is said about it.
+    #
+    # The box is rounded and in the colour of the console's other marks, and hugs the text
+    # rather than spanning the terminal (implementation choices, not decided by the user).
+    # Where the terminal is too narrow for the box and the narrowest text inside it, the
+    # block is drawn without one, since text left to the terminal to wrap would break the
+    # box's right edge on every line.
     pairs = [row for row in _BANNER_ROWS if row is not None]
     key_width = max(len(key) for key, _ in pairs)
-    beside = columns > 2 + key_width + 2 + max(len(text) for _, text in pairs)
-    room = max(columns - 1, _ANSWER_MIN_WIDTH)
+    boxed = columns - 1 - _BANNER_FRAME >= _ANSWER_MIN_WIDTH
+    room = max(columns - 1 - (_BANNER_FRAME if boxed else 0), _ANSWER_MIN_WIDTH)
+    beside = room >= 2 + key_width + 2 + max(len(text) for _, text in pairs)
 
     def typed(key: str, continues: str | None = None) -> str:
         # Coloured as the line would be once typed. A row of several commands is several
@@ -5397,7 +5866,28 @@ def _banner(columns: int, *, styled: bool) -> str:
                 )
             )
     lines.extend(["", *textwrap.wrap("Type /exit or Ctrl-D to quit.", room)])
-    return "\n".join(lines)
+    if not boxed:
+        return "\n".join(lines)
+
+    def edge(glyphs: str) -> str:
+        return theme.paint("mark", glyphs) if styled else glyphs
+
+    shown = [_text_columns(_SGR_SEQUENCE.sub("", line)) for line in lines]
+    inner = max(shown)
+    return "\n".join(
+        [
+            edge(f"╭{'─' * (inner + 2)}╮"),
+            *(
+                f"{edge('│')} {line}{' ' * (inner - used)} {edge('│')}"
+                for line, used in zip(lines, shown, strict=True)
+            ),
+            edge(f"╰{'─' * (inner + 2)}╯"),
+        ]
+    )
+
+
+#: The columns the banner's box adds to each line: an edge and a space on either side.
+_BANNER_FRAME = 4
 
 
 def _positive_float(value: str) -> float:
@@ -5480,6 +5970,11 @@ def _build_parser() -> argparse.ArgumentParser:
             "instead of in the full-screen view (which --no-progress, Windows and "
             "TERM=dumb turn off too)."
         ),
+    )
+    parser.add_argument(
+        "--no-save",
+        action="store_true",
+        help="Do not save this session to ~/.jaz/sessions (every session is saved otherwise).",
     )
     parser.add_argument(
         "-c",
@@ -5584,16 +6079,17 @@ def main(argv: list[str] | None = None) -> int:
         if (progress := _build_progress(args, fullscreen)) is not None:
             stack.enter_context(progress)
 
+        save = not args.no_save
         if args.command is not None:
-            return _run_oneshot(args.command, namespace)
+            return _run_oneshot(args.command, namespace, save=save)
         if args.file is not None:
-            return _run_file(args.file, namespace)
+            return _run_file(args.file, namespace, save=save)
         # Piped/redirected stdin (non-TTY) with no -c: run it as a script, mirroring
         # `jaz <file>` — so `cat x.jaz | jaz` == `jaz x.jaz` (per-line sigils + EOF flush)
         # rather than collapsing to a single prompt. An ad-hoc one-liner prompt is `-c`.
         if not sys.stdin.isatty():
-            return _run_script_source(sys.stdin.read(), namespace)
-        return _interactive(namespace, fullscreen)
+            return _run_script_source(sys.stdin.read(), namespace, save=save)
+        return _interactive(namespace, fullscreen, save=save)
 
 
 if __name__ == "__main__":
