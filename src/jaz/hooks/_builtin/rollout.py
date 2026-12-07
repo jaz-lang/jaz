@@ -348,9 +348,10 @@ class RolloutRecorder(Hook):
             # span outcome union (#1149-#1151): a normal Return is "completed"; a terminal agent
             # Raise (Completed carrying Raise), an Aborted (this invoke's own hook Abort — budget /
             # iteration hard-stop), and a Failed (any other escaping error) all collapse to the
-            # "aborted:<ExceptionType>" stem. The pipeline KEPT that "abort" stem (the design doc's
-            # proposed Abort->CancelInvoke rename was dropped by user decision — see
-            # jaz.hooks.effects.Abort), so a trainer-side filter on the prefix stays valid.
+            # "aborted:<ExceptionType>" stem. The pipeline KEPT that "abort" stem (the
+            # span-lifecycle design's proposed Abort->CancelInvoke rename, PR #1125, was dropped
+            # by user decision — see jaz.hooks.effects.Abort), so a trainer-side filter on the
+            # prefix stays valid.
             outcome = event.outcome
             if isinstance(outcome, Completed):
                 result = outcome.result  # Return | Raise

@@ -5,7 +5,7 @@ from collections.abc import Mapping
 from contextlib import contextmanager
 from datetime import UTC, datetime
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Literal, NoReturn, assert_never
+from typing import TYPE_CHECKING, Any, Literal, NoReturn, assert_never
 
 from jaz._property_contract import require_properties
 from jaz.exceptions import (
@@ -68,7 +68,6 @@ from .effects import (
 if TYPE_CHECKING:
     from collections.abc import Sequence
 
-    from jaz._messages import MessageDict
 from .events import (
     CodeDeleteRecord,
     CodeInsertRecord,
@@ -1239,10 +1238,10 @@ class HookDispatcher:
 
         One shared raise site so every ``_compose_*`` rejects out-of-stage effect kinds with
         the same loud contract (this replaced a warn-and-ignore patchwork, plus one composer
-        that silently dropped — the final stage of span_event_lifecycle.md: a stale hook
-        must fail its first run, not silently no-op). ``BlackboardWrite`` never reaches
-        composition — ``emit()`` partitions it out and applies it at the generational
-        barrier — so it stays valid everywhere without a carve-out here.
+        that silently dropped — the final stage of the span-lifecycle design, PR #1125: a
+        stale hook must fail its first run, not silently no-op). ``BlackboardWrite`` never
+        reaches composition — ``emit()`` partitions it out and applies it at the
+        generational barrier — so it stays valid everywhere without a carve-out here.
         """
         raise InvalidEffectError(
             f"{type(effect).__name__} is not a valid effect at {event_name} "
@@ -1731,7 +1730,7 @@ class HookDispatcher:
 
     @staticmethod
     def _resolve_message_edits(
-        snapshot: "Sequence[MessageDict]", edits: MessageEdits
+        snapshot: "Sequence[dict[str, Any]]", edits: MessageEdits
     ) -> ResolvedMessageEdits:
         """Resolve a query's composed edits into self-contained records against the
         enter-time ``snapshot``.
@@ -1739,8 +1738,8 @@ class HookDispatcher:
         The resolver lives HERE, not on the record dataclasses: the dispatcher is the one place
         that holds both the snapshot and the raw edits at emission time. Resolving once and
         shipping records (rather than bare indices) is what spares every edit-consuming
-        observer its own snapshot-and-index-math machinery (span_event_lifecycle.md,
-        Defect 5). Reuses ``_resolve_edit_index`` — the same resolver
+        observer its own snapshot-and-index-math machinery (the span-lifecycle design,
+        PR #1125). Reuses ``_resolve_edit_index`` — the same resolver
         ``_apply_message_edits`` folds with — so the records agree with the buffer by
         construction; the agent folds the same indices over an identical-content list
         *before* Send fires, so resolution here cannot be the first to see an
@@ -1795,9 +1794,9 @@ class HookDispatcher:
         accept an ``Abort`` on every arm — so "no effect is valid" below is stated for the
         observation-only callers, not for those. The outcome carried here is already final (the
         transform boundary is ``*Complete``, the supply boundary ``*Send``), so an effect can only
-        be a stale or buggy hook — rejected loudly (this upgraded the stage-1 interim
-        ignore-with-debug-log guard of span_event_lifecycle.md). On the happy path the raise
-        propagates and fails the invoke; on the guarded closes (unwind / ahead of an abort's own
+        be a stale or buggy hook — rejected loudly rather than ignored, so it fails its first run
+        (the span-lifecycle design, PR #1125). On the happy path the raise propagates and fails
+        the invoke; on the guarded closes (unwind / ahead of an abort's own
         raise) it is caught and logged by ``_emit_guarded_exit``, because nothing there may replace
         the exception that must win. ``BlackboardWrite`` never reaches this check — ``emit()``
         partitions it out — so observation-time board writes stay legal.
@@ -1979,8 +1978,8 @@ class HookDispatcher:
         own resolved abort (by identity), else ``Failed``.
 
         This is the ONLY place :class:`Aborted` is constructed, and the rule is
-        **control-plane association** (user decision, final — it supersedes the archived
-        design doc's category-based rule; review of the implementation plan sharpened
+        **control-plane association** (user decision, final — it supersedes the category-based
+        rule of the span-lifecycle design, PR #1125; review of the implementation plan sharpened
         this): a span closes ``Aborted`` iff its OWN invoke's hook control plane issued the
         ``Abort`` effect — the stage CM that resolved it closes ``Aborted`` directly, and
         the same invoke's enclosing spans (the invoke span, when its inner query/exec span
@@ -2077,14 +2076,14 @@ class HookDispatcher:
             )
 
         def _abort(abort_errors: list[Exception]) -> NoReturn:
-            # A composed Abort at any of this span's control stages (Enter/Send/Complete):
-            # close the span Aborted, then raise the carried exception — the abort
-            # propagates instead of being laundered into a terminal Raise result, so no
-            # downstream transform boundary exists at which another hook could revoke it
-            # (span_event_lifecycle.md Defect 3, closed structurally). The guarded
-            # emission-then-raise ordering is what distinguishes this close from the
-            # generic abnormal arm below, which stays Failed. The Aborted Exit fired here honors
-            # an Abort on that (abnormal) arm just like the unwind path: it is folded into `exc`
+            # A composed Abort at any of this span's control stages (Enter/Send/Complete): close
+            # the span Aborted, then raise the carried exception — the abort propagates instead
+            # of being laundered into a terminal Raise result, so no downstream transform
+            # boundary exists at which another hook could revoke it (the revocation hole of the
+            # span-lifecycle design, PR #1125, closed structurally). The guarded
+            # emission-then-raise ordering is what distinguishes this close from the generic
+            # abnormal arm below, which stays Failed. The Aborted Exit fired here honors an
+            # Abort on that (abnormal) arm just like the unwind path: it is folded into `exc`
             # rather than replacing it — see _emit_guarded_exit_honoring_abort.
             nonlocal closed
             exc = self._record_own_abort(abort_errors)
@@ -2273,7 +2272,7 @@ class HookDispatcher:
                 _abort(ctx.abort_errors)
             span = LLMQuerySpan(ctx=ctx)
 
-            def _emit_send(shown_messages: "list[MessageDict]") -> None:
+            def _emit_send(shown_messages: list[dict[str, Any]]) -> None:
                 # Resolve the edit records HERE — the dispatcher holds both the enter
                 # snapshot and the composed edits (see _resolve_message_edits).
                 send_event = LLMQuerySend(

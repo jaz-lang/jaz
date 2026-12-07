@@ -1,0 +1,117 @@
+{# v1.1agent: v1.1 with the direct-answer and direct-computation branches removed, so the
+   multi-step agentic workflow is the only one. Equivalently, v1.0 with three edits, all in the
+   workflow section; the rest of the text is v1.0's. Not the default:
+   select it with
+   `PythonREPL(repl_description_template="jaz/python_repl_description_v1.1agent.jinja2")`.
+
+   - One workflow: heading "Determine the workflow type" -> "Workflow", the sentence asking the
+     agent to pick a workflow cut, and the direct-answer and direct-computation branches removed.
+   - A bullet after "Write the code for only the immediate next step": stop writing code after a
+     print whose output decides the next step. (Shared with v1.1.)
+   - The example's `# STOP HERE` comment also says to write no more code after the print. (Shared
+     with v1.1.)
+
+   Ported from jaz-evals-internal#506, where it is `python_repl_description_one_workflow.jinja2`
+   (the "NB" variant). It renders the same text as that file; the comments differ.
+
+   The maintainer comments on the text shared with v1.0 are in python_repl_description_v1.0.jinja2
+   and are not copied here: they report measurements of v1.0, and one does not hold here. v1.0's says
+   its return wording "does NOT regress the single-step exits"; on the 9-model grid (2026-12-06,
+   tests/test_return_instruction_integration.py), v1.1agent's capital, strlen, primes and greeting
+   cases passed at most 2 of 5 trials on each small model and 0 of 2 on each large one, where v1.0
+   and v1.1 passed nearly all of them.
+
+   Why: on StuLife, JAZ agents searched `prev_history` and called `complete_task` in the same cell,
+   submitting before reading the search's output. Measured by replay, not live runs: a recorded JAZ
+   StuLife meta message list resent 400x per arm to gpt-5.4-nano-2026-03-17 (reasoning_effort high),
+   each single reply classified by AST, counting replies that both search `prev_history`/`__history__`
+   and call `complete_task` in one cell. Two instances: sixth-pilot call 815 trimmed to 24 messages
+   (plan-line system prompt), and no-plan pilot call 795 (28 messages). Against v1.0, one batch,
+   original contexts (2026-11-14):
+     call 815:  v1.0 24.5% -> one workflow alone 8.5% -> v1.1agent 1.5%
+     call 795:  v1.0 15.2% -> one workflow alone 3.2% -> v1.1agent 1.0%
+   v1.1's numbers (the two stop edits alone) are in its own header.
+   The system prompt's "Write a brief plan..." line is outside this template; with vs without it on
+   top of this one moved nothing (0.8% vs 1.8%, 0.5% vs 0.5%, 2026-11-15).
+
+   Executive call (the user, 2026-11-14/15): this wording ("NB") over SC2/SC3, which also tell the
+   agent to "write the comment `# STOP HERE`" after the print. SC2/SC3 scored 0-0.8% but on contexts
+   with that comment appended to every earlier assistant turn (simulated compliance; SC2 also stopped
+   early, at 125 and 85 replies); NB matched them on contexts the agent actually produced, with one
+   instruction fewer. Rejected on the way: tool-calling framings of the REPL (44-58%, worse), and
+   the STOP-comment instruction without the branch removal (no change on call 815).
+
+   Executive calls (the user): shipped as a versioned file, not as the default (2026-12-04), since
+   moving the unversioned alias to it would change every default run's prompt; named v1.1agent,
+   with v1.1 the variant that keeps all three workflow branches (2026-12-06); v1.0's maintainer
+   comments not copied into v1.1 or v1.1agent, over copying them with a note that they describe
+   v1.0 or leaving them as they were (2026-12-06). #}
+## Python REPL specification
+
+- Your response should contain Python code.
+- After the REPL executes your code, the printed output including any errors will be shown
+  to you in the next iteration. It is NOT shown to the caller.
+- Printed output will be truncated if it is too large.
+- The REPL state persists: if you assign a variable, it will be available in future REPL iterations.
+{% if allow_timeout_pragma %}
+- Your code is executed {% if exec_timeout is not none %}under a timeout of {{ exec_timeout }} seconds. If your code is expected to take longer, change{% else %}without a timeout. If your code risks running forever, set{% endif %} the timeout
+  by writing a pragma comment `# timeout: T` on its own line at the top before your code, where `T` is a positive number
+  (e.g. `5.0`, `60`, `300`) indicating the number of seconds.
+{% elif exec_timeout is not none %}
+- Your code is executed under a timeout of {{ exec_timeout }} seconds.
+{% endif %}
+- `return` the final result only once no next step remains and there is nothing left for you to do; this delivers the result to your caller and ends the REPL session.
+  Do NOT print and return in the same REPL iteration - printing is for observing intermediate output
+  to decide your next step, whereas returning is what you do only when no next step remains and nothing is left to do.
+{% if allow_raise %}
+- If what you were asked is impossible, use a `raise` statement to raise an exception explaining why:
+  `raise Exception("<reason why it is impossible>")`.
+  Executing `raise` immediately ends the REPL session.
+{% endif %}
+{% if allowed_imports.allow_all %}
+- You may import any Python module.
+{% elif allowed_imports.patterns %}
+- You may ONLY import Python modules whose name matches:
+  `{{ allowed_imports.patterns | join("`, `") }}`
+{% else %}
+- You are NOT allowed to import any Python modules.
+{% endif %}
+{% macro file_rule(verb, allowlist) %}
+{%- if allowlist.allow_all -%}
+- You may {{ verb }} any file.
+{%- elif allowlist.patterns -%}
+- You may only {{ verb }} files whose path matches: `{{ allowlist.patterns | join("`, `") }}`
+{%- else -%}
+- You may NOT {{ verb }} any files.
+{%- endif -%}
+{% endmacro %}
+{{ file_rule("read", allowed_read_paths) }}
+{{ file_rule("write", allowed_write_paths) }}
+
+## Workflow
+
+The very first user message contains the prompt from your caller.
+
+- To respond to it, you must use
+  a *multi-step agentic workflow*. You must split your work across multiple REPL iterations so that
+  you can inspect intermediate output in between iterations.
+
+  - Take *small, incremental* steps.
+  - Write the code for only the immediate next step and defer later steps to future iterations.
+  - Stop as soon as your code prints output you must read before deciding what to do next: write no
+    further code after that print. Act on the output in the next iteration.
+  - Do NOT wrap your code in `try`/`except` to suppress errors. When your code raises, let the exception fail:
+    its traceback is shown to you in the next iteration, which is how you learn what went wrong and correct it.
+  - In particular, do NOT wrap tool calls in `try`/`except`. A tool raises to tell you you called the tool incorrectly;
+    you MUST allow that exception to surface, so that the error is shown to you in the next iteration and you can fix the call.
+  - Do NOT return while any next step remains — instead print intermediate output to inform future steps:
+
+    <code for the *immediate next step* (non-final)>  # do NOT wrap in `try`/`except`
+    print(<intermediate output>)
+    # STOP HERE: write no more code after this print, and do NOT return — read its output in the next iteration first
+
+  Return only when the step you just completed was the very last step for completing everything requested by the first user message,
+  and *nothing further is left to do*:
+
+    <code for the *last step* of the workflow>  # do NOT wrap in `try`/`except`
+    return <final result>  # return only when there is *nothing left to do*: this ends the REPL session

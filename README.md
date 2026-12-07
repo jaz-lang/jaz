@@ -2,6 +2,8 @@
 
 A Python framework for building and optimizing LLM-agents through intelligent, iterative execution.
 
+[Website](https://jaz-lang.ai) · [Blog](https://jaz-lang.ai/blog/harness-as-a-language/) · [Discord](https://discord.gg/dBrJmSPW5x) · [X (Twitter)](https://x.com/jaz_lang_ai)
+
 If you're using JAZ, please cite [our paper](https://arxiv.org/abs/2609.26891) using the following BibTeX entry:
 ```bibtex
 @article{li2026jaz,
@@ -52,7 +54,7 @@ Environment variables customise the install:
 
 | Variable | Effect |
 |---|---|
-| `JAZ_VERSION` | install that release instead of the latest, e.g. `0.2.0` |
+| `JAZ_VERSION` | install that release instead of the latest, e.g. `0.2.1` |
 | `JAZ_EXTRAS` | extras to install, comma-separated, e.g. `copilot,tracing` |
 | `JAZ_SPEC` | install this requirement verbatim, e.g. a git URL or a local checkout |
 | `JAZ_PYTHON` | the Python version to run jaz on: `3.14` (the default) or newer |
@@ -89,7 +91,7 @@ To pin a specific release, or to install one that has not reached PyPI, use the
 distribution repo and a release tag:
 
 ```bash
-pip install "jaz-lang @ git+https://github.com/jaz-lang/jaz.git@v0.2.0"
+pip install "jaz-lang @ git+https://github.com/jaz-lang/jaz.git@v0.2.1"
 ```
 
 ### API Keys

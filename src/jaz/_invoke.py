@@ -986,9 +986,10 @@ async def ainvoke(
 
     - Recording and replay currently assume invokes start in a fixed order, so concurrent
       sub-invokes can be attributed or replayed out of order.
-    - Concurrent sub-invokes can exceed a :class:`~jaz.hooks.BudgetPool` limit by about the
-      number of LLM queries running at once, since each query is checked against the budget
-      before the others are counted.
+    - Concurrent sub-invokes can exceed a :class:`~jaz.hooks.BudgetPool` cost limit by up to
+      about one LLM query's cost each, since a query's cost is known only when it completes.
+      Queries that fail do not count against its call limit, so they can take the number the
+      provider receives past it.
     """
     # The ainvoke-for-ainvoke surface is the user's design (2026-11-24): the async path binds
     # `ainvoke` instead of `invoke` rather than beside it. `asyncio` is not added to the import
@@ -1007,8 +1008,9 @@ async def ainvoke(
     # An `ainvoke(...)` the agent never awaits does not run, as with any coroutine; that is how
     # async works rather than a limitation of this API (the user's call, review of #1912,
     # 2026-11-27), so it is not listed. #1911 tracks telling the agent about one.
-    # Open limitations: replay under concurrency is #1831
-    # (TrajectoryReplay) and #1310 (ATIFReplay); the BudgetPool overrun is #1913.
+    # Open limitations: replay under concurrency is #1831 (TrajectoryReplay) and #1310
+    # (ATIFReplay). The BudgetPool cost overrun is by construction (see the class docstring) and
+    # has no open issue.
     # Split the positional ConfigOverride out, then resolve the hooks from the remaining
     # positional arguments. See `invoke`.
     config_override, local_hooks = _extract_config_override(

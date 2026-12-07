@@ -39,11 +39,6 @@ from typing import TYPE_CHECKING, Any, cast
 if TYPE_CHECKING:
     from collections.abc import Sequence
 
-    # Annotation-only (the module has `from __future__ import annotations`, so the dataclass
-    # fields below resolve lazily). For `MessageDict` that matters: `jaz.hooks.effects.MessageDict`
-    # must not be a second reachable path to a name `jaz.llm` withdrew. `TurnRecord` is public
-    # via `jaz.llm` and simply rides along under the same guard.
-    from jaz._messages import MessageDict
     from jaz._tokens import TurnRecord
     from jaz.llm._types import LLMResponse
 
@@ -356,20 +351,21 @@ class Abort(Effect):
         error: The exception to abort the invoke with.
     """
 
-    # Naming (span_event_lifecycle.md, revised by user decision): the effect KEEPS ``Abort``;
-    # the shared-stem conflation with the escalation category was resolved by renaming the
-    # *exception* to :class:`~jaz.exceptions.FatalError`, not by renaming the effect. DOM
-    # ``AbortController.abort(reason)`` is this effect's exact precedent — an operation-scoped
-    # stop with a reason payload, containable by the parent — so the mechanism owns the word
-    # "abort"; "fatal" is what the codebase's own ``is_fatal`` predicate already called the
-    # category, making the error's new name tautological. (The rejected alternative — an
-    # invoke-scoped rename of this effect — moved the wrong name: it is the *category* whose
-    # old abort-stem name baked in a claim it couldn't keep; see the rename comment under
-    # ``FatalError``.) No back-compat aliases either way — pre-release.
+    # Naming (the span-lifecycle design, PR #1125, revised by user decision): the effect KEEPS
+    # ``Abort``; the shared-stem conflation with the escalation category was resolved by
+    # renaming the *exception* to :class:`~jaz.exceptions.FatalError`, not by renaming the
+    # effect. DOM ``AbortController.abort(reason)`` is this effect's exact precedent — an
+    # operation-scoped stop with a reason payload, containable by the parent — so the
+    # mechanism owns the word "abort"; "fatal" is what the codebase's own ``is_fatal``
+    # predicate already called the category, making the error's new name tautological. (The
+    # rejected alternative — an invoke-scoped rename of this effect — moved the wrong name: it
+    # is the *category* whose old abort-stem name baked in a claim it couldn't keep; see the
+    # rename comment under ``FatalError``.) No back-compat aliases either way — pre-release.
     #
     # Loop and budget hard-stops emit it at the always-present ``LLMQueryEnter`` (once per turn,
-    # before the LLM call), so a stop is never tied to the *conditional* ``REPLExecComplete``,
-    # which is skipped on a parse-failure turn that has no execution.
+    # before the LLM call), the one point where the loop has already decided to take another
+    # turn; the rule of thumb in ``src/jaz/hooks/README.md`` (Effects) says why not
+    # ``REPLExecComplete``.
     #
     # Termination is a first-class, self-scoping effect rather than a mode of the result effects
     # (#481): un-bundling "stop the loop" from "supply/transform a result" is what lets it be
@@ -501,8 +497,7 @@ class AddInputs(Effect):
     # The prompt-level Add of the symmetric family; its inverse is ``DropInputs``, and the
     # input-level vs namespace-level split mirrors ``DropInputs`` vs ``DropFromNamespace``.
     #
-    # Not valid at the conditional ``REPLExecEnter``, which is skipped on a parse-failure turn
-    # and so is a poor home for injection; per-turn namespace injection is ``AddToNamespace``.
+    # Per-turn namespace injection is ``AddToNamespace``.
 
     inputs: dict[str, object]
 
@@ -1093,10 +1088,10 @@ def _resolve_edit_index(index: int, n: int, *, upper: int, kind: str) -> int:
 
 
 def _apply_message_edits(
-    snapshot: list[MessageDict],
+    snapshot: list[dict[str, Any]],
     drops: set[int],
     adds: list[AddMessages],
-) -> list[MessageDict]:
+) -> list[dict[str, Any]]:
     """Fold message drop/add edits over ``snapshot``, anchored to its original indices.
 
     **Pure** — returns a new list, never mutates ``snapshot``. Both the persistent and
@@ -1138,7 +1133,7 @@ def _apply_message_edits(
         slot = _resolve_edit_index(raw_index, n, upper=n, kind="AddMessages")
         adds_by_slot.setdefault(slot, []).append(add)
 
-    result: list[MessageDict] = []
+    result: list[dict[str, Any]] = []
     for i in range(n + 1):
         for add in adds_by_slot.get(i, []):
             result.extend(add.messages)
@@ -1439,8 +1434,8 @@ def _resolve_modify_results(
 
     An ``Abort`` at the same boundary supersedes the whole fold structurally: the span
     context manager raises its carried exception before calling this, so an abort can never
-    be downgraded by a co-composed transform (the Defect-3 revocation hole of
-    span_event_lifecycle.md, closed by construction rather than by a precedence rule here).
+    be downgraded by a co-composed transform (the revocation hole of the span-lifecycle
+    design, PR #1125, closed by construction rather than by a precedence rule here).
 
     Origin-agnostic, deliberately: the kind is decided by the effects present at *this*
     boundary, so a carried ``Continue`` composed onto an ``original`` terminal (``Return`` /

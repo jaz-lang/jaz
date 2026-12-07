@@ -254,9 +254,9 @@ class REPLExecSend(Event):
     """
 
     # Send marks the *code commit*, not the dispatch to ``repl.exec`` — which is why it
-    # still fires when a supply short-circuits execution (span_event_lifecycle.md, the
-    # default-action framing on LLMQuerySend). Suppliers live HERE, not at Enter: a
-    # supplier/validator decides on the basis of the code, and the code it must see is the
+    # still fires when a supply short-circuits execution (the default-action framing on
+    # LLMQuerySend; the span-lifecycle design, PR #1125). Suppliers live HERE, not at Enter:
+    # a supplier/validator decides on the basis of the code, and the code it must see is the
     # committed one (``ValidateREPLCode`` and a host's suppliers read ``event.code``).
     #
     # Every ``*Send`` event carries the enter-time input edits AND the result of committing
@@ -331,8 +331,8 @@ class REPLExecComplete(Event):
 
     # This is the transform boundary that used to live on REPLExecExit: hooks here see the
     # RAW result and their ModifyExecResult effects compose into the final one, which the
-    # subsequent REPLExecExit then carries (span_event_lifecycle.md — no event can observe
-    # its own composition's output; only the next event can).
+    # subsequent REPLExecExit then carries (the span-lifecycle design, PR #1125 — no event
+    # can observe its own composition's output; only the next event can).
 
     iteration: int
     exec_result: ExecResult

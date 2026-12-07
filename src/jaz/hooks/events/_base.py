@@ -26,9 +26,9 @@ class Completed[T]:
     # The two levels are deliberately separate: the STATUS layer (these variants) wraps the
     # RESULT layer (Continue/Return/Raise, LLMResponse), so `case Completed(Raise(exc))` —
     # an agent-produced raise, captured as data — is structurally distinct from
-    # `Failed(exc)` — the span's machinery unwinding without a result. That is the design's
-    # Raise-as-result-vs-machinery-failure line (span_event_lifecycle.md), expressed in the
-    # type rather than in consumer conventions.
+    # `Failed(exc)` — the span's machinery unwinding without a result. That is the
+    # Raise-as-result-vs-machinery-failure line of the span-lifecycle design (PR #1125),
+    # expressed in the type rather than in consumer conventions.
 
     result: T
 

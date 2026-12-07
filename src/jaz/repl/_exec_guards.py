@@ -2,16 +2,18 @@
 Per-exec resource guards for exec and eval operations: a **timeout** guard
 (prevents infinite loops) and a **memory** guard (prevents runaway allocations
 from OOMing the process). Both are per-thread and per-exec, checked in the
-*same* ``sys.monitoring`` LINE callback, and owner-tagged so a nested invoke can
+*same* ``sys.monitoring`` LINE/JUMP callbacks, and owner-tagged so a nested invoke can
 tell its own breach from an outer exec's.
 
 The timeout guard has two enforcement layers (see
 design/design_features/repl_exec_timeout.md):
 
-Layer 1 -- ``sys.monitoring`` (PEP 669) deadline registry. A single LINE
+Layer 1 -- ``sys.monitoring`` (PEP 669) deadline registry. A LINE
 callback checks a per-thread stack of absolute deadlines and raises an
-owner-tagged ``REPLTimeoutError`` when the nearest one has expired. LINE events
-are scoped to agent-compiled code objects via ``set_local_events`` (registered
+owner-tagged ``REPLTimeoutError`` when the nearest one has expired; every
+backward jump runs the same check, so a loop that never leaves its line
+(``while True: pass``) is interrupted too. LINE and JUMP events are scoped
+to agent-compiled code objects via ``set_local_events`` (registered
 by ``secure_compile``), so jaz internals, library functions, and third-party
 code incur zero overhead. Because the deadline stays expired, the callback
 re-raises on every subsequent line -- a bare ``except:`` in agent code cannot
@@ -42,7 +44,7 @@ a thread the agent spawns would otherwise have no stack and escape Layer 1
 deadlines). To close this, ``threading.Thread.start`` is patched (lazily, on
 the first deadline push) so a thread spawned while deadlines are outstanding
 on the spawning thread *adopts* references to those same deadline entries for
-its lifetime; the existing LINE callback then enforces them in the worker.
+its lifetime; the existing LINE/JUMP callbacks then enforce them in the worker.
 Threads spawned with no deadlines outstanding (jaz internals, litellm, test
 machinery) are untouched. End-of-exec semantics: an entry whose exec
 completed cleanly is *released* on pop (workers that legitimately outlive a
@@ -53,7 +55,7 @@ next deadline pushed on the origin thread releases its latched entries
 (amnesty), bounding how far a latched kill reaches into reused threads (e.g.
 ``ThreadPoolExecutor`` workers serving a later exec).
 
-Memory guard -- a per-thread RSS cap checked in the same Layer 1 LINE callback
+Memory guard -- a per-thread RSS cap checked in the same Layer 1 LINE/JUMP callbacks
 (there is no SIGALRM analogue: a single blocking C-level allocation can outrun
 it, so it is a growth guard, not a hard ceiling). The
 check reads current *process* RSS from ``/proc/self/statm`` (throttled to one
@@ -73,7 +75,8 @@ next Python line, and spawned threads escape the per-thread cap.
 """
 
 # The memory guard is a growth guard rather than a hard ceiling because a single blocking
-# C-level allocation can outrun the LINE-callback check; jaz-lang/jaz#812 tracks that gap.
+# C-level allocation can outrun the LINE-callback check; jaz-lang/jaz-internal#812 documents that gap.
+# TODO(#1850): add the coarse ``RLIMIT_AS`` hard backstop for it.
 
 import asyncio
 import contextlib
@@ -275,7 +278,7 @@ except (AttributeError, ValueError, OSError):  # pragma: no cover - non-POSIX
 # to GBs between two checks and OOM before the next /proc read — Layer 1 can be
 # outrun here, and a smaller interval doesn't fix it (the same loop overshoots at
 # 0.01s too). The intended catch-all is the coarse ``RLIMIT_AS`` hard backstop
-# (kernel-enforced, no per-line sampling), deferred to the #812 follow-up.
+# (kernel-enforced, no per-line sampling): TODO(#1850).
 _MEMORY_CHECK_INTERVAL = 0.1  # seconds
 
 # How long after a Layer 2 raise the same deadline fires again if its owner has not yet seen it.
@@ -750,10 +753,14 @@ class _GuardRegistry:
         # while the previous raise was still unwinding.
         self._prune()
         if self._sigalrm_heap:
-            # TODO(#1809): a delay past ~9.2e9 s overflows `setitimer` after `push` has added its entry.
             # TODO(#1858): this one-shot arm can fire just before a blocking `select` and stay pending
             # until it returns.
-            delay = max(1e-4, self._sigalrm_heap[0][0] - _real_monotonic())
+            # Capped, because a `setitimer` error here would leave `push`'s entry on the heap. A
+            # capped arm fires early, finds nothing expired, and re-arms for what is left.
+            delay = min(
+                _MAX_ITIMER_DELAY,
+                max(1e-4, self._sigalrm_heap[0][0] - _real_monotonic()),
+            )
             signal.setitimer(signal.ITIMER_REAL, delay)
         else:
             signal.setitimer(signal.ITIMER_REAL, 0)
@@ -864,6 +871,20 @@ def _in_event_loop(frame: FrameType | None) -> bool:
     return False
 
 
+# The longest delay `_rearm` passes to `setitimer`: about 11.6 days, so a longer deadline costs
+# one harmless early fire per cap. It sits below every limit past which `setitimer` raises:
+# - CPython converts the seconds to int64 nanoseconds and raises `OverflowError` "timestamp out
+#   of range for platform time_t" past ~9.22e9 s (`pytime_from_double` / `pytime_time_t_overflow`,
+#   https://github.com/python/cpython/blob/v3.12.12/Python/pytime.c#L529-L543); observed on
+#   CPython 3.12.12 / Linux x86-64: 9.223e9 arms, 9.3e9 raises.
+# - XNU's `itimerfix` returns EINVAL for `tv_sec > 100000000`, which CPython raises as
+#   `signal.ItimerError` (https://github.com/apple-oss-distributions/xnu/blob/xnu-10063.101.15/bsd/kern/kern_time.c#L665-L672);
+#   inferred from source, not run on macOS.
+# - FreeBSD's `setitimer` returns EINVAL for `tv_sec > INT32_MAX / 2`, ~1.07e9 s
+#   (https://github.com/freebsd/freebsd-src/blob/release/14.1.0/sys/kern/kern_time.c#L832-L834).
+_MAX_ITIMER_DELAY = 1e6
+
+
 def _sigalrm_handler(signum: int, frame: FrameType | None) -> None:  # noqa: ARG001
     if _registry._in_critical_section or getattr(
         _registry.defer_alarm, "active", False
@@ -923,25 +944,40 @@ def _line_callback(code: CodeType, line_number: int) -> None:  # noqa: ARG001
     _registry.check_memory_current_thread()
 
 
-# sys.monitoring tool id + LINE callback, installed lazily on the first
+def _jump_callback(
+    code: CodeType, instruction_offset: int, destination_offset: int
+) -> object:
+    # A loop that stays on one line (`while True: pass`) raises no LINE event after its first
+    # pass, so the backward jump that closes every loop iteration runs the same checks. A forward
+    # jump cannot repeat without a backward one, so its location is disabled for good: unlike the
+    # per-line check (see register_code), nothing is lost by never seeing it again.
+    if destination_offset > instruction_offset:
+        return sys.monitoring.DISABLE
+    _line_callback(code, 0)
+    return None
+
+
+# sys.monitoring tool id + LINE/JUMP callbacks, installed lazily on the first
 # register_code rather than at import. Deferring the claim keeps jaz from taking
 # a global sys.monitoring tool id away from a host app that merely imports jaz
 # but never runs a deadline-instrumented exec, and makes this consistent with
 # the other two installs (Thread.start patch, SIGALRM handler), which are also
-# lazy. register_code is the only trigger needed: LINE events fire exclusively
+# lazy. register_code is the only trigger needed: LINE/JUMP events fire exclusively
 # on code objects that register_code instrumented via set_local_events, and any
 # exec that reaches push() was compiled (hence register_code'd) first; a raw
 # string exec'd without register_code has no instrumented frames to enforce.
 _TOOL_ID: int | None = None
+# LINE for straight-line code, JUMP for a loop whose every iteration is one line.
+_EVENTS = sys.monitoring.events.LINE | sys.monitoring.events.JUMP
 _monitoring_lock = threading.Lock()
 
 
 def _ensure_monitoring_installed() -> int:
-    """Claim our sys.monitoring tool id and register the LINE callback (once).
+    """Claim our sys.monitoring tool id and register the LINE/JUMP callbacks (once).
 
     Idempotent and thread-safe (double-checked under ``_monitoring_lock``):
     the first caller installs, the rest get the cached id. Called from
-    register_code so the callback is live before any code object has LINE
+    register_code so the callbacks are live before any code object has LINE/JUMP
     events enabled on it.
     """
     global _TOOL_ID
@@ -958,16 +994,19 @@ def _ensure_monitoring_installed() -> int:
         sys.monitoring.register_callback(
             tool_id, sys.monitoring.events.LINE, _line_callback
         )
+        sys.monitoring.register_callback(
+            tool_id, sys.monitoring.events.JUMP, _jump_callback
+        )
         _TOOL_ID = tool_id
         return _TOOL_ID
 
 
 def register_code(code: CodeType) -> None:
-    """Enable LINE events on ``code`` and every code object nested inside it.
+    """Enable LINE and JUMP events on ``code`` and every code object nested inside it.
 
     Called by ``secure_compile`` so that all agent-compiled code -- including
     functions and comprehensions the agent defines -- is covered by the
-    deadline registry's LINE callback, on whatever thread it eventually runs.
+    deadline registry's LINE/JUMP callbacks, on whatever thread it eventually runs.
     Stale registrations are inert: the callback is gated on the running
     thread's deadline stack being non-empty.
 
@@ -992,24 +1031,27 @@ def register_code(code: CodeType) -> None:
     killing the later enforcement.) Registration is therefore decoupled from
     timeouts entirely; the deadline is consulted per line at run time.
 
-    Accepted cost on the no-deadline path: enabling LINE events makes the
-    interpreter dispatch to the callback on *every executed agent line*, even
-    when the empty thread stack means nothing can be enforced (the callback
-    itself just does one dict lookup and returns via ``check_deadline_current_thread``).
-    That per-line dispatch -- not the lookup -- dominates: ~4x on a tight
-    pure-Python loop (vs ~7x with a deadline actually armed). But it is a
-    multiplier on *agent-bytecode* time only: C calls (e.g. ``json.loads``),
+    Accepted cost on the no-deadline path: enabling LINE and JUMP events makes
+    the interpreter dispatch to a callback on *every executed agent line* and
+    *every loop iteration*, even when the empty thread stack means nothing can
+    be enforced (the callback itself just does one dict lookup and returns via
+    ``check_deadline_current_thread``). That dispatch -- not the lookup --
+    dominates, and makes a tight pure-Python loop several times slower, more so
+    with a deadline actually armed. But it is a multiplier on *agent-bytecode* time only: C calls (e.g. ``json.loads``),
     Library/stdlib/jaz frames, and any unregistered code stay scoped-out and
     pay nothing. So for typical glue code -- a handful of lines between LLM and
     tool calls -- the absolute cost is negligible; it is only megaloops of pure
     Python under ``timeout=None`` that visibly pay. This is the price of
     decoupling registration from deadlines, and is accepted.
     """
+    # Observed (CPython 3.12.12, 2M-iteration loops, min of 5): the JUMP subscription makes a
+    # multi-line loop ~1.5x slower than LINE alone, with or without a deadline armed; a one-line
+    # loop, which LINE left unguarded, goes from ~1.1x plain to ~7x (no deadline) / ~34x (armed).
     tool_id = _ensure_monitoring_installed()
     stack = [code]
     while stack:
         c = stack.pop()
-        sys.monitoring.set_local_events(tool_id, c, sys.monitoring.events.LINE)
+        sys.monitoring.set_local_events(tool_id, c, _EVENTS)
         for const in c.co_consts:
             if isinstance(const, CodeType):
                 stack.append(const)
@@ -1241,8 +1283,8 @@ async def guarded_aexec(
     of the timeout, mirroring the sync path.
 
     Two complementary bounds, **no SIGALRM** (Layer 2): a Layer-1 (``sys.monitoring``)
-    deadline interrupts CPU-bound stretches in agent code — and carries any *outer*
-    (foreign) deadlines on the thread's stack — while ``asyncio.timeout`` bounds time
+    deadline interrupts agent Python code at its next line or loop iteration — and
+    carries any *outer* (foreign) deadlines on the thread's stack — while ``asyncio.timeout`` bounds time
     *suspended* at an ``await``, cancelling cleanly into the coroutine. Layer 2 is
     dropped because a SIGALRM firing while the loop is parked in epoll raises into the
     loop internals and tears it down; the cost is that blocking C calls *between* awaits

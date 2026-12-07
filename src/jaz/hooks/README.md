@@ -20,7 +20,7 @@ The hook system was redesigned around **context-based hook management** to achie
 2. **Type system prevents invalid operations** - Can't abort at InvokeExit, can't edit messages anywhere but LLMQueryEnter
 3. **Composition rules are explicit** - No hidden behavior, easy to reason about
 4. **Context managers for lifecycle** - Pythonic way to manage hook activation/deactivation
-5. **Stateless dispatcher** - All state lives in context variables, dispatcher just orchestrates
+5. **Per-invoke dispatcher** - The active hooks live in a context variable; each invoke's dispatcher holds only that invoke's own state
 
 ### Design Trade-offs
 
@@ -31,9 +31,9 @@ The hook system was redesigned around **context-based hook management** to achie
 - Thread and async safety
 
 **What we gave up:**
-- Per-event-type hook registration (now all hooks see all events)
+- Per-event-type hook registration (every active hook sees every event)
 - Explicit hook ordering control (order is implicit via nesting)
-- Per-event-type dispatcher registries (hooks now come from one contextvar)
+- Per-event-type dispatcher registries (hooks come from the contextvar, plus the hooks passed to that one `invoke()`)
 
 The trade-offs were worth it for the cleaner API and better composability.
 
@@ -43,7 +43,7 @@ The trade-offs were worth it for the cleaner API and better composability.
 Discrete points in the agent's execution lifecycle where hooks can observe and influence behavior.
 
 Each of the three spans (invoke, LLM query, REPL execution) fires the same four-stage
-pipeline of value states (`span_event_lifecycle.md`):
+pipeline of value states (the span-lifecycle design, PR #1125):
 
 ```
 proposal ──[edits]──▸ committed input ──[work or supply]──▸ raw result ──[modify]──▸ outcome
@@ -69,7 +69,7 @@ without calling `complete()` trips a loud ERROR log and no exit, deliberately �
 
 Anchor events:
 - `LLMQueryEnter` - Before making an LLM API call (the always-present per-turn boundary)
-- `REPLExecEnter` - Before executing parsed REPL code (conditional — only on runnable code)
+- `REPLExecEnter` - Before executing the turn's code (conditional — only on a turn that reaches execution)
 - `InvokeEnter` - When `jaz.invoke()` is called
 
 **Events are immutable — treat them as completely read-only.** An `Event` is a frozen dataclass (rebinding a field raises `FrozenInstanceError`), `inputs`/`scope` are read-only mappings, and `hooks` is an immutable tuple. The **only** way a hook influences execution — or communicates with another hook — is by **returning effects**. The same event object is dispatched to every hook, so mutating it would let an earlier-ordered hook silently change what a later-ordered hook sees at the same event; effects avoid this because the dispatcher applies them only *after* the whole hook loop, so one hook's output is invisible to the others at the same event. Take the rule as absolute rather than as "whatever raises": enforcement stops at the container, and every object an event hands you below that line is the framework's own rather than a copy — deliberately, so you can *read* real runtime state. Reading through them is fine; mutating one changes the run with none of the ordering guarantees that make effects safe. The `Event` docstring states the boundary and what lies past it.
@@ -130,16 +130,23 @@ payloads (budget/cost, history, loggers) **must match
 on `event.outcome`**: the payload lives on the `Completed` variant (`event.outcome.result`),
 and the non-completed variants carry the terminating error (`event.outcome.exception`) —
 there are no parallel payload fields. Child spans are
-**not** guaranteed to open at all — REPL *execution* events only fire
-when the LLM response parses to runnable code; a turn whose response fails to parse never
-opens an execution span. So never use
-execution events as a proxy for "once per turn" — a hard stop hung there silently never
-fires for perpetually-unparseable output. Rule of thumb: **liveness / per-turn
+**not** guaranteed to open at all — the REPL *execution* span opens only on a turn that
+reaches execution, so a turn whose LLM call failed, or that a hook aborted at any `LLMQuery`
+event (including `LLMQueryComplete` / `LLMQueryExit`, after a response exists), has none. The
+response's content never skips it: there is no parse-failure turn, and empty or nonsense output
+is executed as code. Every turn the execution span skips is one that ends the invoke, so the
+span being conditional is not what places a hard stop. Rule of thumb: **liveness / per-turn
 enforcement → `Abort` at `LLMQueryEnter`** (the always-present per-turn boundary — it fires
-unconditionally once per turn, before the query); **result-composed nudges → execution
-*complete*** (the transform boundary — they intentionally compose with what the code
-actually did, and the subsequent `*Exit` carries the post-transform result). This is how
-`IterationLimit` and `BudgetPool` place their hard stops vs soft force-finish nudges.
+once per turn, before the query, including the first). It is the one point where the loop has
+already decided to take another turn, so a stop there needs no guess about whether the last
+turn ended the run. A hook at `REPLExecComplete` has to guess, from the *raw* result, before
+any other hook's `ModifyExecResult` applies: an `Abort` that ignores the result discards a
+`return` made on the last allowed turn, and one that spares a `Return` lets the loop run past
+the cap when another hook downgrades that `Return` to a `Continue` (as `ReturnType` does with a
+value that fails validation). **Result-composed nudges → execution *complete*** (the
+transform boundary — they intentionally compose with what the code actually did, and the
+subsequent `*Exit` carries the post-transform result). This is how `IterationLimit` and
+`BudgetPool` place their hard stops, and `BudgetForcing` its refusals.
 
 ### Contexts
 Typed contracts between the dispatcher and agent containing composed effects. Each event type has a specific context type.
@@ -246,6 +253,8 @@ when the configuration is worth recording.
 which wins over the base by MRO:
 
 ```python
+from dataclasses import dataclass
+
 @dataclass(eq=False)          # eq=False: hooks are identity objects (deduped by `is`, not value)
 class MyHook(Hook):
     threshold: float = 0.5
@@ -341,7 +350,7 @@ This works across any level of nesting - hooks propagate through:
 - Nested `invoke()` calls
 - Function calls within the hook context
 - Async functions (contextvars are async-safe)
-- Threads started *inside* the hook context (each inherits a copy)
+- Threads, only where the thread starts with a copy of its caller's context — see the thread caveat below
 
 A hook can also be activated **mid-REPL** — in the agent's own turn of code, or by anything that
 turn calls. The agent loop executes each turn's code without `copy_context()`, so the activation
@@ -363,10 +372,15 @@ to cover it, because the turn's code has to unwind the `with` before it can retu
 activation is therefore how an agent scopes a hook over work *it* starts, not a way to change the
 terms of the invoke it is already running.
 
-> **Thread pool caveat**: `ThreadPoolExecutor` workers do **not** inherit the
-> calling thread's hooks — Python's `contextvars` only propagates to threads
-> that are *started* inside the active context, not to pre-existing pool
-> workers.
+> **Thread caveat**: a new thread does **not** inherit the calling thread's hooks
+> by default — `threading.Thread` starts with an empty context unless
+> `sys.flags.thread_inherit_context` is true (the default on free-threaded builds, and
+> set by [`-X thread_inherit_context=1`](https://docs.python.org/3.14/using/cmdline.html#cmdoption-X)
+> on any 3.14+ build) or it is passed `context=`
+> (3.14+; [`threading.Thread`](https://docs.python.org/3.14/library/threading.html#threading.Thread)).
+> A `ThreadPoolExecutor` task does not see them either: `submit()` does not carry
+> the submitter's context into the worker (observed: a hook active around
+> `submit()` is absent in the task, CPython 3.12.12).
 >
 > Inside a **`jaz.invoke` sub-invoke** run in such a worker this is largely
 > mitigated (#727): the ancestor hook chain is closure-threaded on the prehook and
@@ -424,7 +438,7 @@ removed both). Hook lifecycle is managed purely by lexical `with` scoping:
 ```python
 # Activate multiple hooks with native Python syntax
 with Hook1(), Hook2(), Hook3():
-    invoke(...)  # All three hooks active
+    invoke(ReturnType(str), task="task")  # All three hooks active
 ```
 
 ## Architecture
@@ -521,8 +535,8 @@ class WrapUpHook(Hook):
 
     Both live on ``LLMQueryEnter``, the always-present per-turn boundary: the nudge
     because that's the only context where message edits compose, and the hard stop because
-    ``Abort`` there fires once per turn *before* the query (so it never wastes a call and
-    never silently skips a parse-failure turn the way a conditional execution event would).
+    ``Abort`` there fires once per turn *before* the query, once the loop has decided to
+    take another turn (see "Rule of thumb" above for why not ``REPLExecComplete``).
 
     Note ``_iterations`` here is **tree-wide**: one hook instance propagates to
     nested ``invoke()`` calls via contextvars, so the count spans the whole
@@ -614,7 +628,8 @@ with dispatcher.span_repl_exec(enter_event) as span:
     else:
         # Execute REPL code (invoke inputs are injected once at InvokeEnter, not here —
         # AddInputs is InvokeEnter-only, #481)
-        exec_result = repl.exec(code, ...)
+        # The committed code: the proposed code after any InsertCode/DeleteCode edits.
+        exec_result = repl.exec(state, span.committed_code, str(iteration))
 
     # Complete the span; REPLExecComplete fires as the block unwinds, then REPLExecExit
     # carries the post-transform result.
@@ -797,12 +812,17 @@ The context-based design makes hooks easy to test in isolation. `HookDispatcher`
 API (`jaz.hooks._dispatcher`); a test that drives it directly is coupled to internals.
 
 ```python
+from jaz import ConfigOverride, get_config
 from jaz.hooks._dispatcher import HookDispatcher
+from jaz.hooks.effects import AddMessages
+from jaz.hooks.events import LLMQueryEnter
+from jaz.llm import MockLLM
 
 def test_my_hook():
     """Test hook in isolation."""
-    # The default context is empty, so MyHook is the only active hook.
-    with MyHook():
+    # MyHook is the hook from "Hooks" above. The default context is empty, so it is the
+    # only active hook. `get_config()` below needs an LLM configured; the MockLLM is never queried.
+    with ConfigOverride(llm=MockLLM(lambda messages: "")), MyHook():
         # One dispatcher per test: every field on it is per-invoke state, so there is
         # no shared instance. Unseeded, which is fine unless the hook writes to the
         # blackboard — then call `dispatcher.seed_blackboard()` first.
@@ -830,66 +850,124 @@ To add new capabilities to the hook system:
 
 ### 1. New Event Type
 
+Events are frozen dataclasses, like the base `Event` (a non-frozen subclass of it is a
+`TypeError`). A span is a context manager on the dispatcher that emits its enter event,
+composes the effects into a context, and yields a span object holding that context;
+`span_repl_exec` is the full pattern, including `Abort` handling.
+
 ```python
-# events/my_event.py
-@dataclass
+# hooks/events/_my_custom.py - like hooks/events/_repl_execution.py, which holds the
+# REPL span's events, context and span classes.
+@dataclass(frozen=True)
 class MyCustomEvent(Event):
-    """My custom event. Inherits the required `config` field from Event (#463),
-    plus `timestamp` — the emission stamp emit() sets on every event. Do NOT
-    redeclare a field named `timestamp`: emit() overwrites it."""
+    """My custom event. Of the base fields it inherits from Event, `config`, `invoke_id`
+    and `depth` are required at construction; every other one is stamped by emit(), which
+    overwrites whatever the event was built with. Do NOT redeclare any base field."""
     data: str
 
-# dispatcher.py - add span method. The Agent passes the invoke's effective config
-# into the enter event (self.config); the dispatcher copies it onto the exit event.
+@dataclass(frozen=True)
+class MyCustomEventExit(Event):
+    outcome: Completed | Aborted | Failed
+
+class MyCustomSpan:
+    """What the span CM yields: the composed context, and the result complete() records."""
+
+    def __init__(self, ctx: "MyCustomContext") -> None:
+        self.ctx = ctx
+        self.result: str | None = None
+        self.is_completed = False
+
+    def complete(self, *, result: str) -> None:
+        self.result = result
+        self.is_completed = True
+
+# hooks/_dispatcher.py - on HookDispatcher, add a span method taking the enter event. A
+# raise out of the span fires the exit as a Failed / Aborted outcome; a body that exits
+# cleanly without complete() fires no exit, only an error log (a bug in the caller).
 @contextmanager
-def span_my_custom(self, config: "Config", data: str):
-    enter_event = MyCustomEvent(config=config, data=data)
+def span_my_custom(self, enter_event: MyCustomEvent):
+    def _exit_event(outcome: Completed | Aborted | Failed) -> MyCustomEventExit:
+        return MyCustomEventExit(
+            config=enter_event.config,
+            invoke_id=enter_event.invoke_id,
+            depth=enter_event.depth,
+            outcome=outcome,
+        )
+
     effects = self.emit(enter_event)
-    ctx = self._compose_my_custom(effects)
-    span = Span(ctx=ctx)
     try:
+        span = MyCustomSpan(ctx=self._compose_my_custom(effects))
         yield span
-    finally:
-        if span.is_completed:
-            exit_event = MyCustomEventExit(...)
-            self.emit(exit_event)
+    except BaseException as exc:
+        self.emit(_exit_event(self._unwind_outcome(exc)))
+        raise
+    if span.is_completed:
+        self.emit(_exit_event(Completed(span.result)))
+    else:
+        _log_incomplete_span("MyCustom span was not completed.")
+```
+
+Every event type also needs a typed handler on `Hook` and a `case` routing to it in
+`Hook._dispatch_event`: emitting an event that has no case raises `_JazInternalError`.
+
+```python
+# _dispatcher.py - on Hook, a no-op default for each new event type...
+def on_my_custom(self, event: MyCustomEvent) -> list[Effect]:
+    return []
+
+def on_my_custom_exit(self, event: MyCustomEventExit) -> list[Effect]:
+    return []
+
+# ...and, in Hook._dispatch_event's `match event:`, a case for each:
+#     case MyCustomEvent():
+#         return self.on_my_custom(event)
+#     case MyCustomEventExit():
+#         return self.on_my_custom_exit(event)
 ```
 
 ### 2. New Effect Type
 
 ```python
-# effects.py
-@dataclass
+# hooks/effects.py - effects are frozen dataclasses, like the base Effect.
+@dataclass(frozen=True)
 class MyCustomEffect(Effect):
     """My custom effect."""
     action: str
     data: dict
 
-# dispatcher.py - handle in composition method
+# hooks/events/_my_custom.py - the composed context the span carries (mutable: the
+# composition method fills it).
+@dataclass
+class MyCustomContext:
+    actions: list[tuple[str, dict]] = field(default_factory=list)
+
+# hooks/_dispatcher.py - on HookDispatcher, the composition method. Every effect the stage
+# does not accept must raise, never be dropped; this one accepts no Abort (span_repl_exec
+# shows how to accept it).
 def _compose_my_custom(self, effects: list[Effect]) -> MyCustomContext:
     ctx = MyCustomContext()
     for effect in effects:
         match effect:
             case MyCustomEffect(action=action, data=data):
                 ctx.actions.append((action, data))
+            case _:
+                self._reject_invalid_effect(effect, "MyCustomEvent", "MyCustomEffect")
     return ctx
 ```
 
 ### 3. New Hook
 
-Just implement the `Hook` base class:
+Subclass `Hook` and override the typed handler:
 
 ```python
 class MyCustomHook(Hook):
-    def on_any(self, event: Event) -> list[Effect]:
-        if isinstance(event, MyCustomEvent):
-            return [MyCustomEffect(action="process", data={})]
-        return []
+    def on_my_custom(self, event: MyCustomEvent) -> list[Effect]:
+        return [MyCustomEffect(action="process", data={})]
 ```
 
 ## FAQ
 
-**Q: Why can't I register hooks for specific event types anymore?**
+**Q: Why can't I register hooks for specific event types?**
 
 A: Every active hook receives every event; a hook picks the ones it cares about by overriding the typed `on_<event>` handlers (unimplemented ones are no-ops), or `on_any` to observe them all. One activation model for every hook is what keeps propagation and scoping simple.
 
@@ -911,7 +989,7 @@ with Hook2():
 
 **Q: Are hooks thread-safe?**
 
-A: Yes! `contextvars` automatically creates per-thread contexts, so each thread has its own set of active hooks.
+A: Yes: each thread reads its own `contextvars` context, so activating a hook in one thread never changes another thread's active hooks. A new thread does not see its creator's hooks unless it starts from a copy of that context (see the thread caveat under Automatic Propagation).
 
 **Q: Can I use hooks with async code?**
 

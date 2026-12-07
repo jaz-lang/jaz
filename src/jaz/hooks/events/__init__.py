@@ -129,11 +129,15 @@ and best-effort for a REPL whose namespace it cannot read (see :meth:`BaseREPL.g
 An observer written against one Send reads the others the same way.
 """
 
-# The pipeline framing is design/design_features/span_event_lifecycle.md, fully landed:
-# the four-stage lattice is live (suppliers compose at *Send, transformers at *Complete, *Exit
-# always fires and transforms nothing — the per-turn LLMQueryExit / REPLExecExit accept an Abort
-# on every arm, InvokeExit no effect at all), and the abort model propagates an Abort's
-# carried exception from the span CMs (the aborting invoke's spans close Aborted).
+# The pipeline framing is the span-lifecycle design (PR #1125, a design doc never merged),
+# implemented except where user decisions departed from it: the effect kept the name
+# ``Abort`` rather than the doc's ``CancelInvoke`` (the Naming comment on ``effects.Abort``),
+# and a span closes Aborted by control-plane association rather than the doc's exception
+# category (``HookDispatcher._unwind_outcome``). The four-stage lattice is live (suppliers
+# compose at *Send, transformers at *Complete, *Exit always fires and transforms nothing —
+# the per-turn LLMQueryExit / REPLExecExit accept an Abort on every arm, InvokeExit no effect
+# at all), and the abort model propagates an Abort's carried exception from the span CMs (the
+# aborting invoke's spans close Aborted).
 
 from .._base import Event
 from ._base import Aborted, Completed, Failed

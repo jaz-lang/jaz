@@ -19,12 +19,11 @@ import functools
 import inspect
 from collections.abc import Awaitable
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING, Any, cast
 
 from ._subinvoke import subinvoke_name
 
 if TYPE_CHECKING:
-    from ._messages import MessageDict
     from ._subinvoke import Subinvoke
 
 
@@ -79,7 +78,7 @@ class Thread:
     """
 
     state: object | None = None
-    messages: list[MessageDict] | None = None
+    messages: list[dict[str, Any]] | None = None
     steps: int = 0
     # The sub-invoke primitive of the invoke that is running, which `relay` forwards to.
     # It is not cleared when that invoke ends. Executive call (user, 2026-11-26): "Leave

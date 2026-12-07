@@ -332,8 +332,8 @@ class OTelTracing(Hook):
         exceptional path too (bottom-up as the exception unwinds), so this hook closes its
         OTel spans at their natural point, in order, with ERROR status and the terminating
         exception — instead of leaking them to ``teardown()`` with inflated, out-of-order
-        durations. ``teardown()`` is retained as the backstop for the machinery gaps the
-        design doc documents (a failure during the exit-emit itself).
+        durations. ``teardown()`` is retained as the backstop for what the exit events cannot
+        close, such as a failure during the exit-emit itself.
         """
         # The abnormal arm exists because #892 made the span context managers fire exit events on
         # every path, including the one where an exception is already unwinding. Ambient context
@@ -386,7 +386,7 @@ class OTelTracing(Hook):
                 # closes at its OWN exit event now — the abort carve-out that skipped
                 # LLMQueryExit is gone, and abnormal unwinds fire the child exits
                 # bottom-up before this one. teardown() remains the backstop for the
-                # machinery gaps the design doc documents.
+                # gaps _end_span_abnormal's docstring names.
                 span = spans.pop(invoke_id, None)
                 invoke_roots.pop(invoke_id, None)
                 if span:
@@ -465,8 +465,8 @@ class OTelTracing(Hook):
                                 f"{type(result).__name__}"
                             )
                     # No orphan sweep here anymore: the enter/send-abort carve-out died
-                    # with the abort-propagation model (span_event_lifecycle.md, final
-                    # stage) — an aborted query now fires its own LLMQueryExit(Aborted),
+                    # with the abort-propagation model (the span-lifecycle design, PR #1125)
+                    # — an aborted query now fires its own LLMQueryExit(Aborted),
                     # closed by the abnormal arm above, so a completing invoke can have
                     # no dangling per-turn children.
                     span.end()

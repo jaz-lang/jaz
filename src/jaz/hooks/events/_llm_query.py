@@ -6,7 +6,6 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from typing import Any
 
-from jaz._messages import MessageDict
 from jaz.llm._types import LLMResponse
 
 from .._base import Event, ExecutionContext
@@ -22,7 +21,7 @@ class LLMQueryEnter(Event):
     """Fired once per turn, before making an LLM API call.
 
     **Fires on every turn** — it is the always-present per-turn boundary, unlike the
-    conditional REPL execution events (skipped when the response fails to parse). That
+    conditional REPL execution events (skipped on a turn that never reaches execution). That
     makes it the home of per-turn loop and budget control.
 
     Allowed effects:
@@ -202,9 +201,9 @@ class LLMQuerySend(Event):
             (dropped message content + persistence; added messages + resolved position).
     """
 
-    # Send is a *default-action* event (span_event_lifecycle.md): emitting it IS the offer
-    # of the committed input to result producers — the DOM model, where handlers may take
-    # over (a supply effect answers inline, overriding the default producer; an abort
+    # Send is a *default-action* event (the span-lifecycle design, PR #1125): emitting it IS
+    # the offer of the committed input to result producers — the DOM model, where handlers
+    # may take over (a supply effect answers inline, overriding the default producer; an abort
     # declines the input) and otherwise the default action runs (the provider call). That is
     # why it fires on the supplied path too, and why suppliers live here rather than at
     # Enter (a supplier decides on the basis of the input, and the input it must see is the
@@ -455,13 +454,13 @@ class LLMQuerySpan:
         # and must not import the dispatcher; the CM closes over the enter event + composed
         # edits so ``send()`` needs only the committed list, and stores the Send-composed
         # supply on ``supplied_response``). None on a hand-built span.
-        self._emit_send: Callable[[list[MessageDict]], None] | None = None
+        self._emit_send: Callable[[list[dict[str, Any]]], None] | None = None
         # Response supplied by a Send-composed ``SupplyLLMResponse`` (e.g. ``TrajectoryReplay``), if
         # any. When set, the caller uses it in place of calling the provider; the query
         # still completes normally with it. Set by ``send()``.
         self.supplied_response: LLMResponse | None = None
 
-    def send(self, shown_messages: list[MessageDict]) -> None:
+    def send(self, shown_messages: list[dict[str, Any]]) -> None:
         """Fire :class:`LLMQuerySend` with this query's committed message list.
 
         Called by the agent loop once the enter-time edits have been folded into the list

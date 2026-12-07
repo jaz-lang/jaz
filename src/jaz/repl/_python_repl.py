@@ -124,9 +124,9 @@ def _reraise_if_fatal(e: BaseException, timeout_owner: object) -> None:
     # a fatal into a terminal *result*, so a child's FatalError re-entered the parent's
     # transform pipeline (record as Completed-with-Raise, transformers get a shot) instead
     # of unwinding past it. Re-raising is what makes FatalError containment structural
-    # (span_event_lifecycle.md stage 3); the is_fatal classification itself — including
-    # the non-negotiable abort-in-group containment rule — transfers unchanged (see
-    # ``jaz.exceptions.is_fatal``).
+    # (the cancellation-model stage of the span-lifecycle design, PR #1125); the is_fatal
+    # classification itself — including the non-negotiable abort-in-group containment rule —
+    # transfers unchanged (see ``jaz.exceptions.is_fatal``).
     if (
         _is_foreign_timeout(e, timeout_owner)
         or _is_foreign_memory_error(e, timeout_owner)

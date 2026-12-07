@@ -29,9 +29,9 @@ turn is irrelevant — any invoke continuing past the aggregate budget is stoppe
   LLM query) once the aggregate cost/calls reach the budget. Reaching the budget IS the
   stop — there is no buffer. It fires before the *first* turn's query too, so an invoke
   born into an already-exhausted pool stops before any LLM call. It lives on the
-  always-present ``LLMQueryEnter`` (fires unconditionally once per turn), not the REPL
-  *execution* events (skipped when the LLM response fails to parse, which would
-  otherwise pay for queries forever on perpetually-unparseable output).
+  always-present ``LLMQueryEnter`` (fires once per turn), not the REPL *execution* events,
+  which come after the query it should refuse (see the rule of thumb in
+  ``src/jaz/hooks/README.md``, Effects).
 - **Warning** (approaching the budget) → a transient ``AddMessages`` (at
   ``on_llm_query_enter``) once the remaining budget falls to an opt-in ``warn_*_remaining``
   headroom (absolute dollars / calls left, not a fraction). The message is the caller's
@@ -41,6 +41,7 @@ turn is irrelevant — any invoke continuing past the aggregate budget is stoppe
 
 from __future__ import annotations
 
+import asyncio
 import threading
 
 from jaz.exceptions import BudgetPoolExhaustedError, ModelPricingUnavailableError
@@ -50,7 +51,13 @@ from jaz.hooks.events import (
     LLMQueryEnter,
     LLMQueryExit,
 )
-from jaz.hooks.events._base import Completed
+from jaz.hooks.events._base import Completed, Failed
+
+
+def _was_cancelled(outcome: object) -> bool:
+    return isinstance(outcome, Failed) and isinstance(
+        outcome.exception, asyncio.CancelledError
+    )
 
 
 def _model_label(model: str | None) -> str:
@@ -94,6 +101,17 @@ class BudgetPool(Hook):
     ``warn_calls_remaining`` appreciably larger than a typical turn's cost / a single call so
     the warning turn is not skipped.
 
+    **Concurrent queries.** A query's call is counted when the query starts, so of the queries
+    that start at the same time (sub-invokes run with ``gather`` under :func:`jaz.ainvoke`, or a
+    host's own concurrent invokes) only as many run as ``calls_budget`` has left. Its cost is
+    known only when it completes, so concurrent queries can exceed ``cost_budget`` by up to
+    about one query's cost each. A cancelled query stays counted, as the provider may already
+    have received it, including one cancelled before it was sent. A query that fails is not
+    counted, so a start can be refused because of queries still in flight that later fail.
+    Under :func:`jaz.invoke`, a query interrupted by a REPL timeout or Ctrl-C counts as failed,
+    so it is not counted; under :func:`jaz.ainvoke` the same interruption is a cancellation and
+    is counted.
+
     **Missing token usage degrades; it does not crash.** A provider may return a response
     with no usage block; this hook does not track tokens, so a missing usage block is a
     non-event for it. A missing *cost* (``cost_usd is None``) under a ``cost_budget`` is a
@@ -127,8 +145,9 @@ class BudgetPool(Hook):
             is all-``None`` (no warning) or both.
     """
 
-    # This hook is a PURE ENFORCER: it holds the one budget plus a running scalar aggregate
-    # (`_total_cost`, `_total_calls`) over the LLM calls in scope, and nothing else. It once
+    # This hook is a PURE ENFORCER: it holds the one budget, a running scalar aggregate
+    # (`_total_cost`, `_total_calls`) over the LLM calls in scope, and the reservations of
+    # queries still in flight (`_reserved`). It once
     # kept a *forest* of per-invoke `CostTracker` nodes (one tree per top-level invoke, nested
     # invokes chained onto their parent) and flushed a JSON cost envelope at teardown via a
     # `json_path` param. That forest was removed (executive call): it duplicated the tree the
@@ -147,7 +166,8 @@ class BudgetPool(Hook):
     # sub-invoke's cost is never counted, so the aggregate under-reports rather than erroring —
     # a delegating task can run up cost the pool never sees.
     #
-    # The hook holds NO per-invoke state and reads no `invoke_id`: every `LLMQueryEnter` /
+    # The hook holds no per-invoke state beyond the in-flight reservations, and reads `invoke_id`
+    # only to key them, never to decide scope: every `LLMQueryEnter` /
     # `LLMQueryExit` it can see comes from inside an invoke, because both `span_llm_query` call
     # sites are in `_agent.py`'s `do_one_repl_iteration` / `ado_one_repl_iteration`, inside
     # `span_invoke`. So there is nothing to gate on — booking and enforcing on every query the
@@ -169,11 +189,13 @@ class BudgetPool(Hook):
     # partly inside a pool is a malformed activation, not a supported third shape.
     #
     # Mechanics kept out of the docstring: the hook handles `LLMQueryEnter` (enforcement +
-    # warning) and `LLMQueryExit` (accounting: += cost, += 1 call — AND the uncosted-model
+    # warning + reserving the call) and `LLMQueryExit` (accounting: += cost, settling the
+    # reservation — AND the uncosted-model
     # backstop, an `Abort` on the Completed arm that reads the final post-transform cost). The
     # hard stop is an `Abort` at `LLMQueryEnter` — the top of the turn, before the query — chosen
-    # because that event is the always-present per-turn boundary; REPL *execution* is skipped
-    # for unparseable output, so enforcing there would let a turn slip past the budget. The
+    # because that event is the always-present per-turn boundary, and the one that precedes a
+    # turn's query: enforcing at REPL *execution* would pay for one query an exhausted pool should
+    # have refused (an invoke's first); the hooks README's rule of thumb (Effects) gives the rest. The
     # warning is an `AddMessages`. There is deliberately no buffer and no `ModifyExecResult`
     # rewrite of results: the only two levers are prompt text and the hard stop.
     #
@@ -271,6 +293,11 @@ class BudgetPool(Hook):
         # budget is one shared allowance, so a scalar sum is exactly the enforced quantity.
         self._total_cost = 0.0
         self._total_calls = 0
+        # Queries whose call was counted when they started and not yet settled at their exit,
+        # keyed by (invoke_id, iteration). Assumes a key names one query: an invoke runs one
+        # query at a time and its id is a fresh uuid4, so two queries never hold the same key at
+        # once.
+        self._reserved: set[tuple[str, int]] = set()
         # Guards the aggregate against concurrent sub-agent turns.
         self._lock = threading.RLock()
 
@@ -281,6 +308,7 @@ class BudgetPool(Hook):
         with self._lock:
             self._total_cost = 0.0
             self._total_calls = 0
+            self._reserved.clear()
 
     def teardown(self, exc: BaseException | None = None) -> None:
         """No-op: this hook writes no report. Present so the scope-close contract is explicit."""
@@ -304,9 +332,23 @@ class BudgetPool(Hook):
     # --- events ---
 
     def on_llm_query_exit(self, event: LLMQueryExit) -> list[Effect]:
-        # Non-completed arms (#892 outcome union) record no call: the query failed before
-        # a response — there is no cost or call to book.
+        # A non-Completed arm (#892 outcome union: the query failed, was cancelled, or a hook
+        # aborted it, including at LLMQueryComplete) books no cost. It releases the call its
+        # start reserved, except when the query was cancelled. The user's call (2026-11-25):
+        # cancellation is how `gather` stops the siblings of a refused sub-invoke, after their
+        # requests were sent, so releasing them let the parent's later turns reuse those calls
+        # (observed: a parent gathering 4 children per turn under calls_budget=4 made 10
+        # provider calls when cancelled queries were released, 4 when they stay counted). The
+        # cost is that a query cancelled before it was sent is counted too; this hook cannot
+        # tell the two apart. A query aborted at LLMQueryComplete was answered and paid for but
+        # is released all the same (#1915). Keying on CancelledError makes an interruption count
+        # under jaz.ainvoke but not under jaz.invoke, where a timeout or Ctrl-C surfaces as
+        # another exception; the user chose to document that for now, and #1925 tracks making
+        # both paths count alike.
+        reserved = self._settle_reservation(event.invoke_id, event.iteration)
         if not isinstance(event.outcome, Completed):
+            if reserved and not _was_cancelled(event.outcome):
+                self._release_call()
             return []
         response = event.outcome.result
         # Observed-uncosted-turn BACKSTOP (#1071). It lives HERE (the Completed *Exit), not at
@@ -319,16 +361,21 @@ class BudgetPool(Hook):
         # preserved); the aborted turn books nothing (we return before the booking below). See
         # HookDispatcher._resolve_completed_exit_effects for why the abort is valid at Exit now.
         if response.cost_usd is None and self.cost_budget is not None:
+            if reserved:
+                self._release_call()
             return [Abort(error=self._pricing_error(event.config.llm.model_info.name))]
         # Book the call. An unknown cost (cost_usd None) is recorded as 0.0 — reachable only when
         # there is NO cost_budget (the branch above aborts the cost_budget case), i.e. a calls_budget
-        # over an unpriceable model. `total_llm_calls` is incremented ONLY here, so booking every
-        # completed call (including a free/unknown one) is what lets a calls_budget actually count.
+        # over an unpriceable model. The call itself was already counted when the query started
+        # (see `on_llm_query_enter`), unless this hook did not see that start, as when it was
+        # activated mid-query; such a call is counted here, so every call that reaches this
+        # Completed exit (including a free/unknown one) counts toward a calls_budget.
         with self._lock:
             self._total_cost += (
                 response.cost_usd if response.cost_usd is not None else 0.0
             )
-            self._total_calls += 1
+            if not reserved:
+                self._total_calls += 1
         return []
 
     def on_llm_query_enter(self, event: LLMQueryEnter) -> list[Effect]:
@@ -372,7 +419,7 @@ class BudgetPool(Hook):
         # Hard-stop (aggregate budget reached): abort at the top of the turn, before the
         # LLM query. Global — independent of which invoke this is. Lives on the
         # always-present LLMQueryEnter (fires once per turn, before the first query too),
-        # not REPL *execution* (skipped for unparseable output). Emitted as an Abort
+        # not REPL *execution*, which follows the query it would have refused. Emitted as an Abort
         # (#481); span_llm_query raises BudgetPoolExhaustedError out of the invoke (its spans
         # close Aborted). On the abort turn we emit only the Abort (no warning add — the
         # query is discarded anyway).
@@ -383,16 +430,28 @@ class BudgetPool(Hook):
         # check and its own control plane stops it too. Each invoke in the tree is stopped by
         # its own per-turn check; the top-level one raises BudgetPoolExhaustedError bare to the
         # jaz.invoke() caller.
-        err = self._budget_error()
-        if err is not None:
-            return [Abort(error=err)]
+        #
+        # The check and the call's reservation are one step under the lock: queries that start
+        # concurrently (sub-invokes under `gather`, or a host's own concurrent invokes) would
+        # otherwise all pass the check before any of them was counted, and overspend
+        # `calls_budget` by about the number in flight. A query's cost is known only when it
+        # completes, so `cost_budget` can still be exceeded by about one query's cost per
+        # concurrent query; that is documented on the class.
+        with self._lock:
+            err = self._budget_error()
+            if err is not None:
+                return [Abort(error=err)]
 
-        # The approaching-budget warning is the hook's only agent-facing text: nothing is said
-        # unless an opt-in warn_*_remaining headroom is set and the remaining budget has fallen
-        # to it. Emitted as a transient AddMessages folded into this query. The text is the
-        # caller's warning_text verbatim (an empty string ⇒ emit nothing); the hook adds no
-        # framing. Different hooks' messages are not coalesced.
-        content = "\n".join(t for t in self._warning_texts() if t)
+            # The approaching-budget warning is the hook's only agent-facing text: nothing is
+            # said unless an opt-in warn_*_remaining headroom is set and the remaining budget has
+            # fallen to it. Emitted as a transient AddMessages folded into this query. The text
+            # is the caller's warning_text verbatim (an empty string ⇒ emit nothing); the hook
+            # adds no framing. Different hooks' messages are not coalesced. Read before this
+            # query's call is reserved, so the remaining count it compares is the one before it.
+            content = "\n".join(t for t in self._warning_texts() if t)
+
+            self._reserved.add((event.invoke_id, event.iteration))
+            self._total_calls += 1
         return [AddMessages([{"role": "user", "content": content}])] if content else []
 
     # The observed-uncosted-turn BACKSTOP (#1071) used to live on ``on_llm_query_complete`` here,
@@ -411,6 +470,20 @@ class BudgetPool(Hook):
     def _aggregate_calls(self) -> int:
         with self._lock:
             return self._total_calls
+
+    def _settle_reservation(self, invoke_id: str, iteration: int) -> bool:
+        """Remove the query's reservation; whether its start had reserved a call."""
+        key = (invoke_id, iteration)
+        with self._lock:
+            if key not in self._reserved:
+                return False
+            self._reserved.remove(key)
+            return True
+
+    def _release_call(self) -> None:
+        """Un-count a reserved call whose query is not booked."""
+        with self._lock:
+            self._total_calls -= 1
 
     def _unreportable_cost_error(self, model: str | None) -> Exception:
         """The config error when the client says up front it cannot cost this model."""
@@ -453,7 +526,7 @@ class BudgetPool(Hook):
             calls = self._aggregate_calls()
             if calls >= self.calls_budget:
                 return BudgetPoolExhaustedError(
-                    f"LLM calls budget exhausted: {calls} calls made, "
+                    f"LLM calls budget exhausted: {calls} calls made or in flight, "
                     f"budget was {self.calls_budget}"
                 )
         return None

@@ -79,7 +79,6 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from jaz._messages import MessageDict
 from jaz._provenance import PROVENANCE_KEY, MessageKind, provenance_of
 from jaz._string_utils import safe_repr, summarize_exception
 from jaz.hooks._dispatcher import Hook
@@ -221,7 +220,7 @@ def _serialize_outcome(outcome: InvokeOutcome) -> dict[str, Any]:
     return {"type": "completed", "result": result}
 
 
-def _serialize_message(message: MessageDict) -> dict[str, Any]:
+def _serialize_message(message: dict[str, Any]) -> dict[str, Any]:
     """Serialize a message to JSON-safe form for the ``extra.message_edits`` record.
 
     Minimal local serializer: strips the internal ``PROVENANCE_KEY`` and re-emits it
@@ -293,9 +292,9 @@ class _InvokeState:
     # followed by another query (the invoke's last turn) leaves its entry behind, so without the
     # removal the map would also pin every dropped message's dict for the invoke's lifetime.
     # Named for its key like the sibling ``agent_step_by_iteration``; it holds pairs, not messages.
-    pending_adds_by_iteration: dict[int, list[tuple[MessageDict, dict[str, Any]]]] = (
-        field(default_factory=dict)
-    )
+    pending_adds_by_iteration: dict[
+        int, list[tuple[dict[str, Any], dict[str, Any]]]
+    ] = field(default_factory=dict)
     children: list[_InvokeState] = field(default_factory=list)
     parent_repl_iteration: int | None = None
     depth: int | None = None

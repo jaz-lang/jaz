@@ -9,7 +9,7 @@ breaks the moment a persistent edit (compaction) reorders or inserts messages; e
 provenance does not.
 
 **Storage: an in-dict reserved key, stripped at the provider egress.** Provenance rides
-*inside* the ``MessageDict`` under :data:`PROVENANCE_KEY`, so it carries through
+*inside* the message dict under :data:`PROVENANCE_KEY`, so it carries through
 :func:`jaz.hooks.effects._apply_message_edits` and every ``messages.append(...)`` for free
 (the dict moves by reference) — there is no parallel list to keep aligned. It must never
 reach a provider: the model-facing message list is projected to wire form via
@@ -42,7 +42,6 @@ from dataclasses import dataclass, field
 from enum import StrEnum
 from typing import Any
 
-from jaz._messages import MessageDict
 from jaz._tokens import TOKENS_KEY
 
 
@@ -125,24 +124,24 @@ class MessageProvenance:
         }
 
 
-# Reserved MessageDict key holding a MessageProvenance. Never sent to a provider — projected
+# Reserved message-dict key holding a MessageProvenance. Never sent to a provider — projected
 # out by to_wire_messages() at egress. Accessed only via the helpers below, never inline, so
 # the magic string lives in exactly one place.
 PROVENANCE_KEY = "__jaz_provenance__"
 
 
-def provenance_of(message: MessageDict) -> MessageProvenance | None:
+def provenance_of(message: dict[str, Any]) -> MessageProvenance | None:
     """The message's provenance, or ``None`` if it was never stamped (e.g. a message a
     hook constructed by hand)."""
     return message.get(PROVENANCE_KEY)
 
 
-def set_provenance(message: MessageDict, provenance: MessageProvenance) -> None:
+def set_provenance(message: dict[str, Any], provenance: MessageProvenance) -> None:
     """Stamp ``message`` in place. Idempotent-friendly: overwrites any existing stamp."""
     message[PROVENANCE_KEY] = provenance
 
 
-# Every reserved sidecar key that may ride inside a MessageDict. provenance.py owns this
+# Every reserved sidecar key that may ride inside a message dict. provenance.py owns this
 # set because it already owns the sidecar channel and the egress choke point below; a new
 # sidecar key added elsewhere MUST be registered here or it will leak to providers. The
 # import direction is acyclic: jaz._tokens keeps zero runtime jaz imports (see its module
@@ -151,8 +150,8 @@ RESERVED_KEYS: frozenset[str] = frozenset({PROVENANCE_KEY, TOKENS_KEY})
 
 
 def to_wire_messages(
-    messages: list[MessageDict], keep: frozenset[str] = frozenset()
-) -> list[MessageDict]:
+    messages: list[dict[str, Any]], keep: frozenset[str] = frozenset()
+) -> list[dict[str, Any]]:
     """Provider-ready copies with reserved sidecar keys removed, except those in ``keep``.
 
     ``keep`` is the consuming backend's :attr:`jaz.llm._base.BaseLLM.extra_message_keys` —

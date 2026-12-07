@@ -311,7 +311,9 @@ def _mapped_error(
         error_type == "context_limit"
         or _class_for_code(error_code) is ContextWindowExceededError
         or status_code == 413
-        # TODO(#1752): the CLI's no-status error for a prompt it could not compact is missed.
+        # The CLI's own no-status error for a prompt it could not compact is matched before this,
+        # in `_session_error`, which still has the CLI's message before jaz prefixes it, so the
+        # match can be anchored at its start.
         or (
             status_code == 400
             and any(marker in message.lower() for marker in _CONTEXT_LENGTH_MARKERS)
@@ -427,6 +429,18 @@ _RESEND_REASONS = frozenset(
 )
 
 
+# The start of the message the CLI sends, with type "query" and no status, for a prompt its
+# automatic compaction could not shrink: "The provider rejected the prompt as too long, but
+# automatic recovery could not reduce it. Reduce context before retrying." (observed: found by
+# driving Copilot CLI 1.0.97 through SDK 1.0.11 offline against a local fake provider answering
+# 413; the CLI sent one request and reported one `assistant.turn_retry` with reason
+# "forced_compaction" before the error; #1752). None of `_CONTEXT_LENGTH_MARKERS` covers it, and they
+# are read only with a 400. Matched only at the start of a message that came with no status, so a
+# provider's error that merely quotes the phrase keeps its own mapping, and one with a status is
+# mapped by that status, as `_mapped_error` maps every other error.
+_UNCOMPACTABLE_PROMPT_MESSAGE = "The provider rejected the prompt as too long"
+
+
 def _session_error(error: Any, *, session_has_history: bool = False) -> LLMError:
     """A ``SessionErrorData`` in jaz's taxonomy."""
     # The request id is GitHub's own (`provider_call_id`, the `x-github-request-id` header, which
@@ -435,13 +449,21 @@ def _session_error(error: Any, *, session_has_history: bool = False) -> LLMError
     # the one to quote to GitHub; the Copilot service's (`x-copilot-service-request-id`) is the
     # fallback when it is absent. `remediation` is read with `getattr` because SDK 1.0.11, the
     # oldest the extra allows, has no such field.
+    message = f"Copilot runtime error ({error.error_type}): {error.message}"
+    request_id = error.provider_call_id or error.service_request_id
+    if error.status_code is None and str(error.message or "").startswith(
+        _UNCOMPACTABLE_PROMPT_MESSAGE
+    ):
+        return ContextWindowExceededError(
+            message, code=error.error_code, request_id=request_id
+        )
     return _mapped_error(
-        f"Copilot runtime error ({error.error_type}): {error.message}",
+        message,
         error.status_code,
         error_type=error.error_type,
         error_code=error.error_code,
         remediation=_enum_value(getattr(error, "remediation", None)),
-        request_id=error.provider_call_id or error.service_request_id,
+        request_id=request_id,
         session_has_history=session_has_history,
     )
 
@@ -506,15 +528,35 @@ async def _abort_quietly(session: Any) -> None:
     # so it is sent first. Best-effort: on a dead CLI it fails, and that must not replace the
     # timeout. Bounded, because the SDK waits on the request with no timeout of its own and a
     # CLI that is alive but not answering would hold the call past jaz's `timeout` (the 10 s
-    # is an implementation choice, not decided by the user). TODO(#1680): the `disconnect`
-    # that follows is unbounded the same way.
+    # is an implementation choice, not decided by the user).
     try:
-        await asyncio.wait_for(session.abort(), timeout=_ABORT_TIMEOUT_S)
+        await asyncio.wait_for(session.abort(), timeout=_SESSION_CLEANUP_TIMEOUT_S)
     except Exception:
         pass
 
 
-_ABORT_TIMEOUT_S = 10.0
+async def _disconnect_quietly(session: Any) -> None:
+    """Close ``session``, best-effort: it is abandoned whether or not the close succeeds."""
+    # Bounded as `_abort_quietly` is: the SDK sends the close with no timeout, `session.destroy`
+    # before 1.0.13 and `session.detach` from it
+    # (https://github.com/github/copilot-sdk/blob/v1.0.11/python/copilot/session.py#L2974,
+    # https://github.com/github/copilot-sdk/blob/v1.0.21/python/copilot/session.py#L3657), and
+    # a request without one waits forever on a CLI that is alive but not answering
+    # (https://github.com/github/copilot-sdk/blob/v1.0.11/python/copilot/_jsonrpc.py#L190-L195,
+    # https://github.com/github/copilot-sdk/blob/v1.0.21/python/copilot/_jsonrpc.py#L238-L241).
+    # Errors are swallowed because a session on a dead CLI cannot close, and the error from
+    # trying must not replace the one that ended the turn.
+    try:
+        await asyncio.wait_for(session.disconnect(), timeout=_SESSION_CLEANUP_TIMEOUT_S)
+    except Exception:
+        pass
+
+
+_SESSION_CLEANUP_TIMEOUT_S = 10.0
+# Each cleanup step gets its own bound, so they add: a call can outlast `timeout` by one bound
+# after a fresh session's successful turn (the close), two after its timeout (abort, close), and
+# three on the reuse path when the previous session is dropped first. The `timeout` arg's
+# docstring states this for users; keep the two in step.
 
 
 def _sdk_transport_errors() -> tuple[type[BaseException], ...]:
@@ -650,7 +692,10 @@ class GitHubCopilotLLM(BaseLLM):
             Defaults to ``<jaz config dir>/copilot``.
         github_token: GitHub token to authenticate with. Defaults to the SDK's own
             resolution (environment variables, then a signed-in CLI).
-        timeout: Seconds to wait for one completion.
+        timeout: Seconds to wait for one completion. Cleaning up the session afterwards
+            (aborting a turn that timed out, closing the session) is bounded separately, at
+            10 s per step, so one attempt can run up to 20 s past ``timeout``, or 30 s with
+            ``reuse_session``, which may first close the previous session.
         reuse_session: Keep one Copilot session alive across calls instead of starting a
             fresh one per completion.
         retry_policy: How failed calls are retried; see :class:`RetryPolicy`. The Copilot CLI
@@ -906,13 +951,7 @@ class GitHubCopilotLLM(BaseLLM):
                 session, events, prompt, errors, usages, retries
             )
         finally:
-            try:
-                await session.disconnect()
-            except Exception:
-                # Best-effort, as in `_drop_session`: the session is abandoned either way, and
-                # one on a dead CLI cannot close, so the error from trying must not replace the
-                # one that ended the turn.
-                pass
+            await _disconnect_quietly(session)
 
         filtered = _filtered_error(usages, self._model)
         if filtered is not None:
@@ -949,9 +988,10 @@ class GitHubCopilotLLM(BaseLLM):
         """Send ``prompt`` on ``session``, returning ``(content, response)``.
 
         ``errors``, ``usages`` and ``retries`` are the lists the session's event handler collects
-        ``SessionErrorData``, ``AssistantUsageData`` and ``AssistantTurnRetryData`` into. The
-        first error, in jaz's taxonomy, is what a failed turn raises, not retried by jaz if the
-        CLI already retried the turn; a turn with no reply that the content filter does not
+        ``SessionErrorData``, ``AssistantUsageData`` and ``AssistantTurnRetryData`` into. A
+        failed turn whose usage shows it was filtered raises ``ContentPolicyViolationError``;
+        any other failed turn raises its first error, in jaz's taxonomy, not retried by jaz if
+        the CLI already retried the turn. A turn with no reply that the content filter does not
         explain raises ``ServerError``, and one whose model calls a tool raises
         ``APIResponseValidationError``.
         """
@@ -959,6 +999,21 @@ class GitHubCopilotLLM(BaseLLM):
         def collected_error() -> Exception | None:
             if not errors:
                 return None
+            # The usage's verdict wins over the error's: the CLI reports a filtered turn in its
+            # usage (see `_filtered_error`), and an error it might send alongside could carry a
+            # type or code jaz does not know as a filter, which would map to a retried
+            # `ServerError` or to its status's class, and a retry is filtered again.
+            # Precedence as implemented: `_filtered_error` reads only the last usage, so a filtered
+            # last usage beats every error, a 401/429/5xx included, even when the CLI resent the
+            # filtered call and the resend failed without sending usage of its own.
+            # Assumes the filtered call's usage arrives before the error: `send_and_wait` stops
+            # waiting on the first `session.error`
+            # (https://github.com/github/copilot-sdk/blob/v1.0.11/python/copilot/session.py#L1792-L1794),
+            # so usage sent after it is not collected yet and the error decides. The CLI's order
+            # is unknown, since today it sends no `session.error` for a filtered turn at all.
+            filtered = _filtered_error(usages, self._model)
+            if filtered is not None:
+                return filtered
             mapped = _session_error(errors[0], session_has_history=session_has_history)
             # The Copilot CLI retries a failed model call itself before it reports the error, and
             # jaz's own retries would multiply that: driven through a bring-your-own-key provider
@@ -1053,10 +1108,7 @@ class GitHubCopilotLLM(BaseLLM):
             # `send_and_wait` re-raises from it — status code discarded
             # (https://github.com/github/copilot-sdk/blob/v1.0.11/python/copilot/session.py#L1794-L1797).
             # Re-deriving the taxonomy from the event is what keeps a 429 or 5xx retryable (the
-            # bare `Exception` is not) and gives a 401/403/400 its class. TODO(#1741): this
-            # runs before `_filtered_error` reads the usage, so a filtered turn that also sent a
-            # `session.error` jaz does not recognise as a filter would take that error's class: a
-            # retried `ServerError` with no status, or its status's class.
+            # bare `Exception` is not) and gives a 401/403/400 its class.
             mapped = collected_error()
             if mapped is None:
                 raise
@@ -1208,12 +1260,7 @@ class GitHubCopilotLLM(BaseLLM):
         session, self._session = self._session, None
         self._session_turns = []
         if session is not None:
-            try:
-                await session.disconnect()
-            except Exception:
-                # Best-effort: the session is being abandoned either way, and a failure to close
-                # a dying session must not mask the error that led here.
-                pass
+            await _disconnect_quietly(session)
 
     @staticmethod
     def _to_llm_response(

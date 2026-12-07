@@ -5,7 +5,7 @@ immediately: while active, an attempted ``return`` or ``raise`` is converted int
 recoverable Continue (via a ``ModifyExecResult`` at ``REPLExecComplete`` carrying a
 ``Continue``) with a ``BudgetForcingError``, so the agent sees the error and continues.
 A finish only ever comes from execution, so the conditional ``REPLExecComplete`` is exactly
-this hook's scope — it never wanted parse-failure turns (which produce no result to refuse).
+this hook's scope — a turn that never reaches execution has no result to refuse.
 
 Apply it as a context manager around an invoke::
 

@@ -270,9 +270,9 @@ class InvokeExit(Event):
             (``Completed[Return | Raise] | Aborted | Failed``).
     """
 
-    # The Completed payload being the POST-transform value is the #906 fix
-    # (span_event_lifecycle.md): observers of this event finally record what the invoke
-    # actually returned. See the Complete→Exit ordering comment in ``span_invoke``.
+    # The Completed payload being the POST-transform value is the #906 fix (the
+    # span-lifecycle design, PR #1125): observers of this event finally record what the
+    # invoke actually returned. See the Complete→Exit ordering comment in ``span_invoke``.
     #
     # No time fields: the former start_time/end_time (interval-on-record, #1011) were
     # replaced by the base ``Event.timestamp`` — see its field comment in hooks/_base.py

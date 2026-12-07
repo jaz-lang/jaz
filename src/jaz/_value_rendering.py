@@ -220,7 +220,9 @@ def _format_module(name: str | None, mod: types.ModuleType) -> str:
     author's own statement of its public surface, and otherwise every name it assigns or
     annotates without a leading underscore. A nested module renders as one line, not walked
     into. A package also names its submodules that are not yet imported, on one line,
-    without importing them. On Python 3.14, reading the module's annotations evaluates them.
+    without importing them; one that shares its name with an ``__all__`` entry a module-level
+    ``__getattr__`` serves is noted on that entry's line instead. On Python 3.14, reading the
+    module's annotations evaluates them.
     """
     # Rendered like a class, by executive call (user, 2026-10-04): a module is a namespace of
     # things to call, which is what the class walk describes. It used to render only its
@@ -259,6 +261,7 @@ def _format_module(name: str | None, mod: types.ModuleType) -> str:
     mod_name = own.get("__name__")
     package = mod_name.split(".")[0] if isinstance(mod_name, str) else None
     imported: dict[str, list[str]] = {}
+    shadowed: set[str] = set()
     for n in names:
         if n in own and _is_deprecated(own[n]):
             continue
@@ -283,18 +286,28 @@ def _format_module(name: str | None, mod: types.ModuleType) -> str:
                 lines.append(_member_line(mod, n, annotations))
             else:
                 imported.setdefault(origin, []).append(n)
-        elif n in submodules:
-            # Declared in `__all__` and not yet imported: listed with the other submodules,
-            # ahead of the `__getattr__` branch, since a lazy package's `__getattr__` for it is
-            # typically that import. TODO(#1876): one that supplies something else under a
-            # submodule's name is misnamed as the submodule.
-            continue
         elif "__getattr__" in own:
             # Declared in `__all__`, supplied by the module's PEP 562 `__getattr__` on first
             # access. Not fired: that is typically an import. (A module built with
             # `importlib.util.LazyLoader` is different: `vars()` above loads it, as it did
-            # before.)
-            lines.append(f"  - `{n}` (loaded on first access)")
+            # before.) A submodule of the same name is noted on this line rather than listed
+            # as the name: `pkg.x` and `from pkg import x` give whatever `__getattr__` returns,
+            # typically that submodule but not always, until `import pkg.x` runs, which never
+            # consults `__getattr__` and binds the submodule over it (observed: a package whose
+            # `__getattr__` returns `len`, CPython 3.12.12 and 3.14.3). Saying both is the user's
+            # call (2026-11-04, #1876) over listing it as the submodule, wrong when
+            # `__getattr__` supplies something else, and over dropping the submodule, which
+            # hides it in the common case.
+            if n in submodules:
+                shadowed.add(n)
+                lines.append(
+                    f"  - `{n}` (loaded on first access; a submodule of that name exists)"
+                )
+            else:
+                lines.append(f"  - `{n}` (loaded on first access)")
+        elif n in submodules:
+            # Declared in `__all__` and not yet imported: listed with the other submodules.
+            continue
         else:
             # A stale `__all__` entry: nothing defines it. Not `(unreadable)`, which means
             # reading a value that exists raised.
@@ -303,8 +316,8 @@ def _format_module(name: str | None, mod: types.ModuleType) -> str:
         _named_group(f"imported from `{origin}`", group)
         for origin, group in imported.items()
     )
-    if submodules:
-        lines.append(_named_group("submodules (not yet imported)", submodules))
+    if unlisted := [n for n in submodules if n not in shadowed]:
+        lines.append(_named_group("submodules (not yet imported)", unlisted))
     return "\n".join(lines)
 
 

@@ -3,6 +3,39 @@
 All notable user-facing changes to JAZ. Versions follow the distribution on PyPI
 (`jaz-lang`); the import name is `jaz`.
 
+## 0.2.1 — 2026-12-07
+
+### Added
+
+- **Versioned prompt templates**, such as `jaz/system_prompt_v1.0.jinja2`, whose own text never
+  changes: name one in a `*_template` setting to pin a prompt. It fixes the template's text,
+  not the descriptions JAZ renders into it. Unversioned names stay v1.0.
+- **REPL descriptions v1.1 and v1.1agent**
+  (`jaz/python_repl_description_v1.1.jinja2`): the agent stops writing code after a print it
+  must read; v1.1agent keeps only the multi-step workflow. JAZ 0.3.0 will make v1.1 the default;
+  name `jaz/python_repl_description_v1.0.jinja2` to keep today's.
+
+### Fixed
+
+- `BudgetPool`'s `calls_budget` holds under concurrent queries. `cost_budget` can still be
+  exceeded by about one query's cost per query running at once.
+- A one-line loop (`while True: pass`) stops at its exec timeout under `jaz.ainvoke` or off
+  the main thread, and a huge `# timeout:` no longer breaks later execs. Tight loops in agent
+  code run slower.
+- `LiteLLM` and `GitHubCopilotLLM` raise `ContextWindowExceededError` for more context
+  overflows. LiteLLM errors in the caller's own setup (endpoint, credentials, headers, JSON
+  input) now raise at once, as LiteLLM's own exception or a `ValueError`, rather than as a
+  retried `ServerError`. A LiteLLM cache hit costs nothing.
+- `GitHubCopilotLLM`: a filtered turn that also carries a session error raises
+  `ContentPolicyViolationError`, and closing a session can no longer hang; cleanup can add up
+  to 20 s past `timeout` (30 s with `reuse_session`).
+- Rendering lists a name a lazy package's `__getattr__` serves as "loaded on first access",
+  not as an unimported submodule.
+
+### Documentation
+
+- `jaz/hooks/README.md`'s examples run against the current API.
+
 ## 0.2.0 — 2026-12-01
 
 ### Breaking changes

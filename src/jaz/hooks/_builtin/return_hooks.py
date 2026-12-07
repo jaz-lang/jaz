@@ -792,7 +792,7 @@ class ValidateReturn[ReturnT](Hook):
         # override may have reinstated a Return past our per-turn check, so this is the last
         # chance to reject an invalid value — terminally (Raise), since the invoke is already
         # finishing (mirrors the terminal branch of on_repl_exec_complete). InvokeComplete is
-        # the invoke's transform boundary (#568 / span_event_lifecycle.md).
+        # the invoke's transform boundary (#568; the span-lifecycle design, PR #1125).
         effects: list[Effect] = []
         result = event.result
         already_ok = self._validated_ok.pop(event.invoke_id, None)
@@ -816,8 +816,8 @@ class ValidateReturn[ReturnT](Hook):
 
     def on_repl_exec_complete(self, event: REPLExecComplete) -> list[Effect]:
         result = event.exec_result
-        # Only a RETURN carries a value to validate; regular code / RAISE / parse-failure
-        # turns produce no return value, so there is nothing to check.
+        # Only a RETURN carries a value to validate; regular code and RAISE turns produce no
+        # return value, so there is nothing to check.
         if not isinstance(result, Return):
             return []
         try:

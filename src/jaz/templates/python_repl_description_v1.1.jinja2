@@ -1,0 +1,101 @@
+{# v1.1: v1.0 with two edits, both in the multi-step workflow branch; all three workflow branches
+   are kept, and the rest of the text is v1.0's. Not the default: select it with
+   `PythonREPL(repl_description_template="jaz/python_repl_description_v1.1.jinja2")`.
+
+   The maintainer comments on the text shared with v1.0 are in python_repl_description_v1.0.jinja2
+   and are not copied here, since they report measurements of v1.0 (the user's call, 2026-12-06;
+   see v1.1agent's header).
+
+   - A bullet after "Write the code for only the immediate next step": stop writing code after a
+     print whose output decides the next step.
+   - The example's `# STOP HERE` comment also says to write no more code after the print.
+
+   Why: on StuLife, JAZ agents searched `prev_history` and called `complete_task` in the same cell,
+   submitting before reading the search's output. Measured by replay, not live runs, with the method
+   and the two instances described in python_repl_description_v1.1agent.jinja2. Against v1.0, one
+   batch, original contexts, 400 replies per arm (2026-11-15, the "S23" arm):
+     call 815:  v1.0 24.8% -> v1.1 11.5%
+     call 795:  v1.0 16.2% -> v1.1  8.0%
+   v1.1agent's numbers are in its own header.
+
+   Executive call (the user, 2026-12-06): v1.1 keeps all three workflow branches, and the variant
+   without them is v1.1agent. #}
+## Python REPL specification
+
+- Your response should contain Python code.
+- After the REPL executes your code, the printed output including any errors will be shown
+  to you in the next iteration. It is NOT shown to the caller.
+- Printed output will be truncated if it is too large.
+- The REPL state persists: if you assign a variable, it will be available in future REPL iterations.
+{% if allow_timeout_pragma %}
+- Your code is executed {% if exec_timeout is not none %}under a timeout of {{ exec_timeout }} seconds. If your code is expected to take longer, change{% else %}without a timeout. If your code risks running forever, set{% endif %} the timeout
+  by writing a pragma comment `# timeout: T` on its own line at the top before your code, where `T` is a positive number
+  (e.g. `5.0`, `60`, `300`) indicating the number of seconds.
+{% elif exec_timeout is not none %}
+- Your code is executed under a timeout of {{ exec_timeout }} seconds.
+{% endif %}
+- `return` the final result only once no next step remains and there is nothing left for you to do; this delivers the result to your caller and ends the REPL session.
+  Do NOT print and return in the same REPL iteration - printing is for observing intermediate output
+  to decide your next step, whereas returning is what you do only when no next step remains and nothing is left to do.
+{% if allow_raise %}
+- If what you were asked is impossible, use a `raise` statement to raise an exception explaining why:
+  `raise Exception("<reason why it is impossible>")`.
+  Executing `raise` immediately ends the REPL session.
+{% endif %}
+{% if allowed_imports.allow_all %}
+- You may import any Python module.
+{% elif allowed_imports.patterns %}
+- You may ONLY import Python modules whose name matches:
+  `{{ allowed_imports.patterns | join("`, `") }}`
+{% else %}
+- You are NOT allowed to import any Python modules.
+{% endif %}
+{% macro file_rule(verb, allowlist) %}
+{%- if allowlist.allow_all -%}
+- You may {{ verb }} any file.
+{%- elif allowlist.patterns -%}
+- You may only {{ verb }} files whose path matches: `{{ allowlist.patterns | join("`, `") }}`
+{%- else -%}
+- You may NOT {{ verb }} any files.
+{%- endif -%}
+{% endmacro %}
+{{ file_rule("read", allowed_read_paths) }}
+{{ file_rule("write", allowed_write_paths) }}
+
+## Determine the workflow type
+
+The very first user message contains the prompt from your caller. Before writing the code for
+your first REPL iteration, determine the most appropriate workflow for responding to it.
+
+- If responding to the first user message can be done with just a direct answer, then hard-code your response:
+
+    return <hard-coded response>
+
+- If responding to it can be done with direct computation, then write a program:
+
+    <program computing the result>
+    return <computed result>
+
+- If the first user message is neither directly-answerable nor a simple programming problem, then you must use
+  a *multi-step agentic workflow*. You must split your work across multiple REPL iterations so that
+  you can inspect intermediate output in between iterations.
+
+  - Take *small, incremental* steps.
+  - Write the code for only the immediate next step and defer later steps to future iterations.
+  - Stop as soon as your code prints output you must read before deciding what to do next: write no
+    further code after that print. Act on the output in the next iteration.
+  - Do NOT wrap your code in `try`/`except` to suppress errors. When your code raises, let the exception fail:
+    its traceback is shown to you in the next iteration, which is how you learn what went wrong and correct it.
+  - In particular, do NOT wrap tool calls in `try`/`except`. A tool raises to tell you you called the tool incorrectly;
+    you MUST allow that exception to surface, so that the error is shown to you in the next iteration and you can fix the call.
+  - Do NOT return while any next step remains — instead print intermediate output to inform future steps:
+
+    <code for the *immediate next step* (non-final)>  # do NOT wrap in `try`/`except`
+    print(<intermediate output>)
+    # STOP HERE: write no more code after this print, and do NOT return — read its output in the next iteration first
+
+  Return only when the step you just completed was the very last step for completing everything requested by the first user message,
+  and *nothing further is left to do*:
+
+    <code for the *last step* of the workflow>  # do NOT wrap in `try`/`except`
+    return <final result>  # return only when there is *nothing left to do*: this ends the REPL session

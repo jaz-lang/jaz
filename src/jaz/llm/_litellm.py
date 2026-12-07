@@ -26,6 +26,7 @@ import warnings
 # relative import and confuse readers. The public name is the class ``LiteLLM``, imported from
 # ``jaz.llm``; nothing imports this module directly.
 from collections.abc import Mapping
+from types import CodeType
 from typing import Any, NamedTuple
 
 from .._component import repr_call
@@ -434,6 +435,19 @@ _LITELLM_CLASS_PREFIX = re.compile(r"litellm\.(\w+): ")
 # What a handler's missing-key error says: "API key", "api_key", "FIREWORKS_API_KEY" (see
 # `_mapped_by_class`).
 _NAMES_API_KEY = re.compile(r"api[ _]?key", re.IGNORECASE)
+# How a client setup `ValueError`, raised before any request, begins (see `_mapped_by_class`).
+_SETUP_VALUE_ERRORS = (
+    # The `openai` SDK's Azure client with no endpoint, sync and async
+    # (https://github.com/openai/openai-python/blob/v2.20.0/src/openai/lib/azure.py#L221-L223,
+    # #L502-L504; the same wording at v2.54.0).
+    "Must provide one of the `base_url` or `azure_endpoint` arguments",
+    # https://github.com/BerriAI/litellm/blob/v1.105.0/litellm/main.py#L3957-L3960
+    "Missing Predibase Tenant ID",
+    # https://github.com/BerriAI/litellm/blob/v1.105.0/litellm/llms/triton/completion/transformation.py#L163-L168
+    "Invalid Triton API base:",
+    # https://github.com/BerriAI/litellm/blob/v1.105.0/litellm/llms/snowflake/common_utils.py#L20-L21
+    "Missing Snowflake JWT key",
+)
 # LiteLLM's provider tag, sometimes with its class name inside ("AzureException APIError - ").
 # https://github.com/BerriAI/litellm/blob/v1.105.0/litellm/litellm_core_utils/exception_mapping_utils.py#L2122
 _PROVIDER_TAG = re.compile(r"(\w+Exception)(?: \w*Error)? - ")
@@ -813,6 +827,58 @@ _QUOTA_MESSAGES = tuple(
     )
 )
 
+# A context overflow, by the wording a provider's error message begins with, for providers that
+# send no structured code for it (a `context_length_exceeded` code decides by itself, see
+# `_exceptions._class_for_code`). Matched at the start of the error object's message, whatever
+# class LiteLLM chose and whatever the status, by the rule and for the reason `_QUOTA_MESSAGES`
+# is; LiteLLM's own detection matches its phrases anywhere in the text, so a prompt quoting one
+# trips it, and it knows none of these
+# (https://github.com/BerriAI/litellm/blob/v1.105.0/litellm/litellm_core_utils/exception_mapping_utils.py#L82-L114).
+_CONTEXT_OVERFLOW_MESSAGES = tuple(
+    re.compile(pattern, re.IGNORECASE)
+    for pattern in (
+        # Mistral, at the top level of the body (community-sourced: a real body in
+        # https://github.com/mistralai/client-python/issues/502).
+        r"prompt contains \d+ tokens(?: and \d+ draft tokens)?, too large for model with \d+ maximum context length",
+        # xAI, in the body's `error` string (community-sourced: real bodies in
+        # https://github.com/scross01/chatbridge/issues/1, and the second wording in
+        # https://github.com/blueberrycongee/wuu/issues/239).
+        r"this model's maximum prompt length is \d+",
+        r"failed to start sampling: \[input_too_large\]",
+        # Fireworks (community-sourced: a real body in
+        # https://github.com/fw-ai/cookbook/issues/134).
+        r"the prompt is too long: \d+, model maximum context length: \d+",
+        # OpenRouter, with a straight or a curly apostrophe (community-sourced: real
+        # messages in https://github.com/agno-agi/agno/issues/3980 and
+        # https://github.com/QwenLM/qwen-code/issues/5950).
+        r"this endpoint['\u2019]s maximum context length is \d+ tokens",
+        # SGLang's server check
+        # (https://github.com/sgl-project/sglang/blob/v0.5.22/python/sglang/srt/managers/tokenizer_manager.py#L1376-L1383).
+        r"requested token count exceeds the model's maximum context length",
+        # SGLang's scheduler check, an abort at 400 that the OpenAI server returns as the
+        # error's message
+        # (https://github.com/sgl-project/sglang/blob/v0.5.22/python/sglang/srt/managers/utils.py#L277-L281,
+        # https://github.com/sgl-project/sglang/blob/v0.5.22/python/sglang/srt/managers/schedule_batch.py#L2125-L2129,
+        # https://github.com/sgl-project/sglang/blob/v0.5.22/python/sglang/srt/managers/tokenizer_manager.py#L1916-L1918,
+        # https://github.com/sgl-project/sglang/blob/v0.5.22/python/sglang/srt/entrypoints/openai/serving_base.py#L116-L121).
+        r"input length \(\d+ tokens\) exceeds the maximum allowed length",
+        # Ollama's /v1, for a model it cannot context-shift (by default the deepseek2 family);
+        # any other model's over-long prompt is truncated with no error
+        # (https://github.com/ollama/ollama/blob/v0.40.11/llm/llama_server.go#L299-L335,
+        # https://github.com/ollama/ollama/blob/v0.40.11/llm/llama_server.go#L2635,
+        # https://github.com/ollama/ollama/blob/v0.40.11/server/sched.go#L172-L190,
+        # returned as the error's message by
+        # https://github.com/ollama/ollama/blob/v0.40.11/middleware/openai.go#L65-L79).
+        r"the prompt is longer than the context length currently available to the model",
+        # vLLM's engine check
+        # (https://github.com/vllm-project/vllm/blob/v0.11.0/vllm/v1/engine/processor.py#L535-L538,
+        # returned as the error's message by https://github.com/vllm-project/vllm/blob/v0.11.0/vllm/entrypoints/openai/serving_chat.py#L322-L324).
+        # Its server's own check says "This model's maximum context length is", which LiteLLM
+        # matches.
+        r"the (?:decoder|encoder) prompt \(length \d+\) is longer than the maximum model length",
+    )
+)
+
 # Gemini / Vertex (429 RESOURCE_EXHAUSTED): a `google.rpc.QuotaFailure` violation whose
 # `quotaId` is a per-day quota (`GenerateRequestsPerDayPerProjectPerModel-FreeTier`), which
 # resets at midnight Pacific (https://ai.google.dev/gemini-api/docs/rate-limits). A per-minute
@@ -1010,6 +1076,15 @@ def _relayed_error(error: dict[str, Any]) -> dict[str, Any] | None:
     return inner if isinstance(inner, dict) else nested
 
 
+def _error_says_overflow(error: dict[str, Any], *, relayed: bool) -> bool:
+    """Whether a provider ``error`` object's message is a context overflow's."""
+    message = _error_message(error)
+    if any(pattern.match(message) for pattern in _CONTEXT_OVERFLOW_MESSAGES):
+        return True
+    nested = _relayed_error(error) if relayed else None
+    return nested is not None and _error_says_overflow(nested, relayed=False)
+
+
 def _error_says_quota(error: dict[str, Any], *, relayed: bool) -> bool:
     """Whether a provider ``error`` object carries a quota marker."""
     message = _error_message(error)
@@ -1070,22 +1145,28 @@ def _decoded_a_response(error: BaseException) -> bool:
     """Whether ``error`` is a ``JSONDecodeError`` raised decoding an HTTP response's body."""
     # LiteLLM also decodes the caller's own input while it builds a request, before anything is
     # sent: a tool call's `arguments` on `anthropic/`, `gemini/` and `ollama_chat/` (found by
-    # sending `"{not json"` through each, LiteLLM 1.105.0). That fails the same way on every
-    # attempt, and the provider never saw it, so it must not read as a garbled response. Those
-    # decode with `json.loads` directly; every garbled response on the 22 routes probed was
-    # decoded by `httpx.Response.json`, which is what tells them apart here (an implementation
-    # choice, not decided by the user). Neither the chain's shape nor LiteLLM's class can: a
-    # tool call's decode on `gemini/` chains as `APIConnectionError<Exception<JSONDecodeError`,
-    # as a garbled 200 does on `openai/`. A route that decodes a response some other way is not
-    # matched, and keeps the class LiteLLM's error maps to.
+    # sending `"{not json"` through each, LiteLLM 1.105.0), and `vertex_credentials` on
+    # `vertex_ai/`. That fails the same way on every attempt, and the provider never saw it, so
+    # it must not read as a garbled response (see `_is_local_input_error` for which of them pass
+    # through). Those decode with `json.loads` directly; every garbled response on the 22 routes
+    # probed was decoded by `httpx.Response.json`, which is what tells them apart here (an
+    # implementation choice, not decided by the user). Neither the chain's shape nor LiteLLM's
+    # class can: a tool call's decode on `gemini/` chains as
+    # `APIConnectionError<Exception<JSONDecodeError`, as a garbled 200 does on `openai/`. A route
+    # that decodes a response some other way is not matched, and keeps the class LiteLLM's error
+    # maps to.
     import httpx
 
-    if not isinstance(error, json.JSONDecodeError):
-        return False
-    decode = httpx.Response.json.__code__
+    return isinstance(error, json.JSONDecodeError) and _raised_in(
+        error, {httpx.Response.json.__code__}
+    )
+
+
+def _raised_in(error: BaseException, codes: set[CodeType]) -> bool:
+    """Whether a frame of ``error``'s traceback runs one of the code objects ``codes``."""
     frame = error.__traceback__
     while frame is not None:
-        if frame.tb_frame.f_code is decode:
+        if frame.tb_frame.f_code in codes:
             return True
         frame = frame.tb_next
     return False
@@ -1146,6 +1227,17 @@ def _classified(litellm: Any, chain: _Chain) -> Exception | None:
         and type(mapped) is not by_code
     ):
         return by_code(mapped.message, status_code=mapped.status_code)
+    # So does a provider's overflow wording, where no code named a cause (see
+    # `_CONTEXT_OVERFLOW_MESSAGES`).
+    if (
+        isinstance(mapped, LLMError)
+        and by_code is None
+        and type(mapped) is not ContextWindowExceededError
+        and _error_says_overflow(_error_object(chain), relayed=True)
+    ):
+        return ContextWindowExceededError(
+            mapped.message, status_code=mapped.status_code
+        )
     # A provider's structured "bad credential" field overrides the class, as a quota marker does:
     # see `_is_bad_credential`.
     if (
@@ -1203,22 +1295,76 @@ def _classified(litellm: Any, chain: _Chain) -> Exception | None:
                 mapped.message, status_code=status
             )
         # No response and no transport failure: if a programming error is what failed, it is a
-        # bug, which passes through rather than being retried (see `_BUG_CLASSES`).
+        # bug, which passes through rather than being retried (see `_BUG_CLASSES`), as does a
+        # failure of the caller's setup or a known decode of its input.
         if response is None and (
-            isinstance(chain.failed, _BUG_CLASSES) or _is_local_failure(chain.failed)
+            isinstance(chain.failed, _BUG_CLASSES)
+            or _is_local_failure(chain.failed)
+            or any(_is_local_input_error(link) for link in chain.links)
         ):
             return None
     return mapped
 
 
+def _is_local_input_error(error: BaseException) -> bool:
+    """Whether ``error`` is a ``JSONDecodeError`` LiteLLM raised decoding the caller's input."""
+    # Matched by the LiteLLM function that decoded it, each one that builds a request from the
+    # caller's input rather than reading a response, and that otherwise ends as a retried
+    # `ServerError` (found by sending malformed input through each, LiteLLM 1.105.0):
+    #   * a tool call's `arguments` on `gemini/`
+    #     (https://github.com/BerriAI/litellm/blob/v1.105.0/litellm/litellm_core_utils/prompt_templates/factory.py#L1138-L1151),
+    #   * a tool call's `arguments` on `ollama_chat/`
+    #     (https://github.com/BerriAI/litellm/blob/v1.105.0/litellm/llms/ollama/chat/transformation.py#L230-L261),
+    #   * `vertex_credentials` on `vertex_ai/`
+    #     (https://github.com/BerriAI/litellm/blob/v1.105.0/litellm/llms/vertex_ai/vertex_llm_base.py#L123-L144).
+    # `anthropic/` decodes `arguments` too, but already raises a `BadRequestError`, which is not
+    # retried. Any other `JSONDecodeError` that no response raised stays a retried `ServerError`:
+    # a garbled body on a route that does not decode it with httpx (`_decoded_a_response`) can be
+    # transient, and passing every unrecognised decode through would end a run on its first
+    # attempt (an implementation choice, not decided by the user). A function LiteLLM renames
+    # stops matching and its input is retried again, which
+    # `test_the_request_side_decoders_resolve` turns red.
+    #
+    # Searched for anywhere in the chain rather than as the failed link: on `gemini/` and
+    # `vertex_ai/` LiteLLM's handler re-raises it as a bare `Exception`, which is then the link
+    # that failed.
+    return isinstance(error, json.JSONDecodeError) and _raised_in(
+        error, _request_side_decoders()
+    )
+
+
+# Where LiteLLM decodes the caller's input as JSON, as (module, qualified name): see
+# `_is_local_input_error`.
+_REQUEST_SIDE_DECODERS = (
+    (
+        "litellm.litellm_core_utils.prompt_templates.factory",
+        "_gemini_tool_call_invoke_helper",
+    ),
+    ("litellm.llms.ollama.chat.transformation", "OllamaChatConfig.transform_request"),
+    ("litellm.llms.vertex_ai.vertex_llm_base", "VertexBase.load_auth"),
+)
+
+
+def _request_side_decoders() -> set[CodeType]:
+    """The code objects of `_REQUEST_SIDE_DECODERS` among the modules already imported."""
+    # Read from `sys.modules` rather than imported: a frame can only run code from a module that
+    # is loaded, and importing one here would load a provider's module for no request.
+    codes: set[CodeType] = set()
+    for module, qualname in _REQUEST_SIDE_DECODERS:
+        target: Any = sys.modules.get(module)
+        for part in qualname.split("."):
+            target = getattr(target, part, None)
+        code = getattr(target, "__code__", None)
+        if isinstance(code, CodeType):
+            codes.add(code)
+    return codes
+
+
 def _local_failures() -> tuple[type[BaseException], ...]:
     """Failures of the caller's setup that LiteLLM wraps like a server failure."""
-    # TODO(#1757): a `JSONDecodeError` of the caller's own input (`vertex_credentials`, a tool
-    # call's `arguments`) is one too, but is retried as a `ServerError`.
-    #
     # An `api_base` without a usable scheme (`httpx.UnsupportedProtocol` on the sync path,
-    # `httpx.InvalidURL` on the async one; a scheme that is not http(s) is `_is_local_failure`'s
-    # other case there), a request httpx refuses to send
+    # `httpx.InvalidURL` on the async one; a scheme that is not http(s) is one of
+    # `_is_local_failure`'s other cases there), a request httpx refuses to send
     # (`LocalProtocolError`, client-side by httpx's own definition:
     # https://github.com/encode/httpx/blob/0.28.1/httpx/_exceptions.py#L222-L228), and a
     # missing optional dependency (`ImportError`, e.g. the Vertex route without google-auth)
@@ -1237,6 +1383,20 @@ def _local_failures() -> tuple[type[BaseException], ...]:
 def _is_local_failure(error: BaseException | None) -> bool:
     """Whether ``error`` is a failure of the caller's setup (`_local_failures`)."""
     if isinstance(error, _local_failures()):
+        return True
+    # A header value with a control character (an API key pasted with its trailing newline, an
+    # `extra_headers` value) is refused before sending: on the sync path as httpx's
+    # `LocalProtocolError` above, on the async one as aiohttp's bare `ValueError`, which LiteLLM
+    # wraps like a dropped connection (both observed, LiteLLM 1.105.0, aiohttp 3.14.3). Its text
+    # is all that tells it apart from the `ValueError`s LiteLLM raises for real conditions
+    # (https://github.com/aio-libs/aiohttp/blob/v3.14.3/aiohttp/http_writer.py#L356-L361, and
+    # the C serializer's https://github.com/aio-libs/aiohttp/blob/v3.14.3/aiohttp/_http_writer.pyx#L116-L120).
+    # The user's call (2026-11-02) over checking the headers jaz can see at construction, which
+    # misses a key LiteLLM reads from the environment: if aiohttp rewords it, the error is
+    # retried as before, and the test pinned to the locked aiohttp goes red.
+    if isinstance(error, ValueError) and str(error).startswith(
+        "Forbidden control character detected in headers"
+    ):
         return True
     # An `api_base` whose scheme is not http(s) fails on the async path as aiohttp's
     # `NonHttpUrlClientError`, which LiteLLM's transport maps to a bare `httpx.RequestError`
@@ -1264,8 +1424,11 @@ def _is_local_failure(error: BaseException | None) -> bool:
 # provider response in the chain, is let through as LiteLLM raised it, so it is not retried and
 # keeps its traceback, as the translation rule beside `LLMError` says of a bug. `ValueError` is
 # left out: LiteLLM raises it for real conditions too, so it stays a retried `ServerError`, except
-# a handler's missing-key `ValueError` (see `_mapped_by_class`); a body that is not JSON
-# (`json.JSONDecodeError`) is a garbled response (see `_classified`).
+# where its text tells it apart (`_mapped_by_class`, `_is_local_failure`). A `json.JSONDecodeError`
+# is left out too: one raised decoding a response's body is a garbled response (see
+# `_classified`), one raised in a LiteLLM function known to decode the caller's own input passes
+# through where it would be a plain `ServerError` (see `_is_local_input_error`), and any other
+# stays a retried `ServerError`.
 #
 # Whatever lies below the bug does not change that, a connection failure included (the user's
 # call, 2026-10-13). LiteLLM's mapper can fail while it maps a connection failure, and then its
@@ -1476,8 +1639,8 @@ def _mapped_by_class(litellm: Any, chain: _Chain) -> Exception | None:
     ``BadRequestError``, so order is load-bearing. Every error in the ``openai`` SDK's ``APIError``
     family is mapped, and so are LiteLLM's ``BudgetExceededError``, the errors its guardrails
     raise to block a call, a guardrail's request to reroute the call, and a missing ``openai``
-    key; any other error outside it, and any other ``openai`` client setup error, is re-raised
-    as-is.
+    key. A client setup ``ValueError`` is raised as a ``ValueError`` with its own text; any other
+    error outside the family, and any other ``openai`` client setup error, is re-raised as-is.
     """
     # LiteLLM's `BadRequestError` subclasses:
     # https://github.com/BerriAI/litellm/blob/v1.105.0/litellm/exceptions.py#L535, #L619, #L945
@@ -1526,8 +1689,8 @@ def _mapped_by_class(litellm: Any, chain: _Chain) -> Exception | None:
     # (`test_auth_failure_points_at_this_console_affordance`) goes red. Checking for a key before
     # the call instead would mean re-implementing how LiteLLM and the SDK resolve credentials, and
     # openai 2.54 accepts others (`workload_identity`, `admin_api_key`; #L232 at the same tag).
-    # TODO(#1709): the Azure client's own setup errors (no endpoint, no `api_version`) are
-    # `ValueError`s, which this does not catch, so they are still retried.
+    # The Azure client's own setup errors are `ValueError`s instead, which the setup rule below
+    # covers.
     setup = _openai_setup_error(oai, chain)
     if setup is not None:
         if "api_key" not in str(setup):
@@ -1547,12 +1710,7 @@ def _mapped_by_class(litellm: Any, chain: _Chain) -> Exception | None:
     # error. The handler's error is what tells a request that was answered: Gemini's transform
     # raises a `ValueError` quoting a 200 body it cannot use, under its `VertexAIError`
     # (https://github.com/BerriAI/litellm/blob/v1.105.0/litellm/llms/vertex_ai/gemini/vertex_and_google_ai_studio_gemini.py#L1745-L1746
-    # and #L2504-L2508), and that body can mention an API key. A `ValueError` for any other
-    # setup problem (Predibase's missing tenant id,
-    # https://github.com/BerriAI/litellm/blob/v1.105.0/litellm/llms/predibase/chat/transformation.py#L330-L333,
-    # an `api_base` Triton cannot parse,
-    # https://github.com/BerriAI/litellm/blob/v1.105.0/litellm/llms/triton/completion/transformation.py#L163-L168)
-    # is still retried: TODO(#1709).
+    # and #L2504-L2508), and that body can mention an API key.
     if (
         chain.response is None
         and chain.provider_error is None
@@ -1565,6 +1723,25 @@ def _mapped_by_class(litellm: Any, chain: _Chain) -> Exception | None:
         return AuthenticationError(
             f"{chain.failed}{_credential_hint(chain.provider, chain.key_source)}"
         )
+    # Other client setup problems are plain `ValueError`s too, raised before any request, and
+    # fail the same way on every attempt (observed: each under LiteLLM's `APIError` or
+    # `APIConnectionError`, sync and async, LiteLLM 1.105.0 with openai 2.20.0). Recognised by
+    # the wording they begin with (`_SETUP_VALUE_ERRORS`), and raised as a `ValueError` with the
+    # handler's own text, failing fast like the other local failures (`_local_failures`): as
+    # with the missing-key rule, LiteLLM's wrapper would show the user its "bug in LiteLLM"
+    # footer for their own misconfiguration. A copy, as raising `chain.failed` from the wrapper
+    # above it would make the chain a cycle. Unlike the missing-key rule, a handler's error may
+    # sit in the chain: LiteLLM wraps the Azure client's error in its `AzureOpenAIError`, and
+    # the start-anchored wording is what keeps a `ValueError` quoting a response out (inferred:
+    # Gemini's, above, begins with LiteLLM's own text). A missing Azure `api_version` is not
+    # among them: LiteLLM fills in its default before building the client
+    # (https://github.com/BerriAI/litellm/blob/v1.105.0/litellm/llms/azure/common_utils.py#L662-L663).
+    if (
+        chain.response is None
+        and isinstance(chain.failed, ValueError)
+        and str(chain.failed).startswith(_SETUP_VALUE_ERRORS)
+    ):
+        return ValueError(str(chain.failed))
     rows: list[tuple[Any, str, type[LLMError]]] = [
         (le, "ContextWindowExceededError", ContextWindowExceededError),
         (le, "ContentPolicyViolationError", ContentPolicyViolationError),
@@ -2400,8 +2577,7 @@ class LiteLLM(BaseLLM):
         # rates apply as LiteLLM applies them
         # (https://github.com/BerriAI/litellm/blob/v1.105.0/litellm/cost_calculator.py#L2046-L2060).
         # TODO(#1732): custom per-token prices LiteLLM registers globally, repricing other
-        # backends on the same model. TODO(#1733): a LiteLLM cache hit keeps the original call's
-        # cost.
+        # backends on the same model.
         # Read rather than recomputed: calling `completion_cost` directly ignores a figure a
         # provider's transform keeps aside and reprices from the map, which on OpenRouter is not
         # what it billed. OpenRouter
@@ -2417,6 +2593,13 @@ class LiteLLM(BaseLLM):
         )
         hidden = getattr(response, "_hidden_params", None)
         hidden = dict(hidden) if isinstance(hidden, Mapping) else {}
+        # A response served from LiteLLM's own cache is marked `cache_hit`
+        # (https://github.com/BerriAI/litellm/blob/v1.105.0/litellm/caching/caching_handler.py#L982-L988)
+        # but keeps the `response_cost` stored with it, the original call's. No provider billed
+        # it, and LiteLLM's own logging books it at 0.0
+        # (https://github.com/BerriAI/litellm/blob/v1.105.0/litellm/litellm_core_utils/litellm_logging.py#L1829-L1833).
+        if hidden.get("cache_hit") is True:
+            return 0.0
         billed = _usd(read_billed(hidden)) if callable(read_billed) else None
         # Priced from the map only when `can_report_cost` said it would be, so the pre-flight
         # check and the cost agree: an Azure deployment name the map does not know was priced

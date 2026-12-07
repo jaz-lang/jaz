@@ -786,7 +786,7 @@ def secure_compile(
         code = cookie_jar.substitute(code)
 
     # 4) register the code-object tree with the timeout deadline registry so
-    # LINE events fire in agent code (on any thread it eventually runs on)
+    # LINE/JUMP events fire in agent code (on any thread it eventually runs on)
     register_code(code)
 
     return code

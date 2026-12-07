@@ -4,9 +4,8 @@ import logging
 import sys
 from collections.abc import Sequence
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
-from jaz._messages import MessageDict
 from jaz._provenance import MessageKind, provenance_of, to_wire_messages
 from jaz._string_utils import abbrev_repr, summarize_exception
 from jaz.hooks._base import Event
@@ -19,11 +18,11 @@ if TYPE_CHECKING:
 
 def _new_message_lines(
     *,
-    messages: Sequence[MessageDict],
+    messages: Sequence[dict[str, Any]],
     invoke_id: str,
     logged_prompt_invokes: set[str],
     logged_message_ids: set[str],
-) -> list[MessageDict]:
+) -> list[dict[str, Any]]:
     """The wire messages to emit as `[Agent] message:` lines for this query's buffer —
     each buffer message exactly once.
 

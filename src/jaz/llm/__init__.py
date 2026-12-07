@@ -30,7 +30,7 @@ from __future__ import annotations
 #
 # Nothing else is exported for reachability. There is no message/usage envelope type: every
 # backend constructs ``LLMResponse`` directly (``SGLangLLM`` says why in a comment — its wire
-# envelope is not OpenAI-shaped), and ``MessageDict`` lives in ``jaz._messages``. Pricing is
+# envelope is not OpenAI-shaped), and a message is a plain ``dict[str, Any]``. Pricing is
 # LiteLLM's job (``litellm.completion_cost``), which is what a caller wanting cost should reach
 # for. The exception taxonomy is public in ``jaz.exceptions`` only; a second path here would be a
 # duplicate nothing imports.

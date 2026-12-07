@@ -118,7 +118,8 @@ class ValidateREPLCode(Hook):
                 # and this hook overrules it — which is exactly the authority Abort names
                 # (the REPL-exec span closes Aborted, and the stop is sticky: no
                 # Complete-time transform can revoke it, where a supplied Raise result was
-                # revocable — the Defect-3 hole of span_event_lifecycle.md). Contrast the
+                # revocable: a later hook's transform could downgrade it to a Continue —
+                # the revocation hole of the span-lifecycle design, PR #1125). Contrast the
                 # return validators (return_hooks.py): they only reshape a terminal the
                 # agent ALREADY produced, so they correctly stay ModifyExecResult.
                 # Unlike ValidateReturn there is no return value to augment the message

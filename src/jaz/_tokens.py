@@ -5,7 +5,7 @@ Two ownership rules generate the whole token-recording design:
 - **A message owns the tokens intrinsic to its own content.** For a sampled assistant turn
   that is the verbatim server output (plus logprobs, weight version, finish reason) — ground
   truth, never re-derived. For any other message it is the ids the chat template rendered for
-  it. These ride *inside* the ``MessageDict`` as a :class:`TokenStamp` under
+  it. These ride *inside* the message dict as a :class:`TokenStamp` under
   :data:`TOKENS_KEY` (the same reserved-key sidecar mechanism as
   :data:`jaz._provenance.PROVENANCE_KEY`), so they follow the message by reference through
   every append, drop, edit and compaction.
@@ -30,7 +30,7 @@ for the caveats).
 # (rejected Option A: a second structure that re-derives — and must continually re-verify —
 # what the message list already determines, and whose consumed-message index cannot represent
 # non-monotone histories produced by routine hooks like IterationLimit) or in a retyped
-# token-aware buffer (rejected Option B: big-bang migration of every list[MessageDict]
+# token-aware buffer (rejected Option B: big-bang migration of every message-list
 # surface, and a buffer is still a current view, not a history). Executive call: Option C
 # (user, 2026-08-13). With ownership in place there is no fidelity invariant left to enforce:
 # nothing is ever re-derived, so nothing can drift.
@@ -44,17 +44,15 @@ for the caveats).
 # recorded as having sent).
 #
 # This module keeps no runtime edge back into jaz.llm: jaz.llm._types imports TurnRecord at
-# runtime (LLMResponse.tokens), so an import the other way would be a cycle. MessageDict lives
-# in jaz._messages, which imports nothing from jaz, so importing it here is a plain import.
+# runtime (LLMResponse.tokens), so an import the other way would be a cycle.
 
 from __future__ import annotations
 
 import uuid
 from dataclasses import dataclass, field
+from typing import Any
 
-from jaz._messages import MessageDict
-
-# Reserved MessageDict key holding a TokenStamp. Stripped at egress (to_wire_messages) for
+# Reserved message-dict key holding a TokenStamp. Stripped at egress (to_wire_messages) for
 # every backend that does not list it in `extra_message_keys`. Accessed only via the
 # helpers below, never inline, so the magic string lives in exactly one place.
 TOKENS_KEY = "__jaz_tokens__"
@@ -193,12 +191,12 @@ class TurnRecord:
     initial: tuple[int, ...] = ()  # BOS / template preamble ids (loss mask 0)
 
 
-def tokens_of(message: MessageDict) -> TokenStamp | None:
+def tokens_of(message: dict[str, Any]) -> TokenStamp | None:
     """The message's token stamp, or ``None`` if it was never stamped (e.g. a message
     that has not yet been sent by a token-native backend)."""
     return message.get(TOKENS_KEY)
 
 
-def set_tokens(message: MessageDict, stamp: TokenStamp) -> None:
+def set_tokens(message: dict[str, Any], stamp: TokenStamp) -> None:
     """Stamp ``message`` in place. Overwrites any existing stamp."""
     message[TOKENS_KEY] = stamp

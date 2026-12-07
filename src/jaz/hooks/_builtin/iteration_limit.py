@@ -25,11 +25,9 @@ span ``Aborted``) and a
 transient ``AddMessages`` at the same ``on_llm_query_enter`` (the approaching-limit warning).
 No ``ModifyExecResult``.
 
-The hard stop deliberately lives on the always-present ``LLMQueryEnter``, not the REPL
-*execution* events: execution enter/exit only fire when the LLM response parses to runnable
-code, so enforcement hung there silently never fires for perpetually-unparseable output (an
-unbounded loop under a ``while True`` core). ``LLMQueryEnter`` fires unconditionally once
-per turn — it is the always-present per-turn boundary that ``Abort`` targets.
+The hard stop deliberately lives on the always-present ``LLMQueryEnter``, which fires once per
+turn before the query, once the loop has decided to take another turn; the rule of thumb in
+``src/jaz/hooks/README.md`` (Effects) says why not ``REPLExecComplete``.
 
 Because the hard stop is hook-emitted (not a loop bound), a stricter
 ``IterationLimit`` stacked in the contextvar user tier tightens *both* the warning
@@ -279,9 +277,8 @@ class IterationLimit(Hook):
         # This is the loop's termination backstop — owned by
         # the hook (the agent loop is unbounded), so a stacked stricter IterationLimit
         # tightens the hard cap too (aborts union; the stricter one fires earlier). It lives
-        # here, not the REPL *execution* events, because those are skipped when the LLM
-        # response fails to parse, so a hard stop there would never fire for
-        # perpetually-unparseable output. On the abort turn we emit only the Abort (no
+        # here, not at REPLExecComplete, for the reason in the hooks README's rule of thumb
+        # (Effects). On the abort turn we emit only the Abort (no
         # warning add — the query is discarded anyway).
         #
         # ``>=``, not ``>``: ``iteration`` is a 0-based position and ``max_iterations`` is a

@@ -9,7 +9,6 @@ if TYPE_CHECKING:
 from tenacity import RetryCallState
 
 from ._config import Config
-from ._messages import MessageDict
 from ._provenance import (
     MessageKind,
     MessageProvenance,
@@ -169,7 +168,7 @@ class Agent:
         # rather than a refactor. Half-done for this one: the stash IS _compose_shown_messages's
         # return value now (the wire projection moved to _to_wire), so the data dependency that
         # justified a separate channel is gone and only that plumbing remains.
-        self._pending_shown_messages: list[MessageDict] | None = None
+        self._pending_shown_messages: list[dict[str, Any]] | None = None
         # The thread this agent's invoke continues, when it was given one (`_open_session`).
         self._thread: Thread | None = None
 
@@ -184,7 +183,7 @@ class Agent:
     def _make_llm_retry_fn(
         self,
         retry_fn: Any,
-        messages: list[MessageDict],
+        messages: list[dict[str, Any]],
         invoke_id: str,
         iteration: int,
         depth: int,
@@ -279,7 +278,7 @@ class Agent:
 
     def _query_with_messages(
         self,
-        messages: list[MessageDict],
+        messages: list[dict[str, Any]],
         *,
         iteration: int,
         depth: int,
@@ -334,8 +333,8 @@ class Agent:
         return result
 
     def _compose_shown_messages(
-        self, span: LLMQuerySpan, messages: list[MessageDict]
-    ) -> list[MessageDict]:
+        self, span: LLMQuerySpan, messages: list[dict[str, Any]]
+    ) -> list[dict[str, Any]]:
         """Fold this query's composed message edits into the list shown to the model.
 
         Shared by the sync and async query paths (only the awaited LLM call differs).
@@ -368,7 +367,7 @@ class Agent:
         self._pending_shown_messages = shown
         return shown
 
-    def _to_wire(self, shown: list[MessageDict]) -> list[MessageDict]:
+    def _to_wire(self, shown: list[dict[str, Any]]) -> list[dict[str, Any]]:
         """Project the committed message list to the configured backend's wire form.
 
         The single **provider-egress** point: strips every reserved sidecar key the configured
@@ -380,7 +379,7 @@ class Agent:
         return to_wire_messages(shown, keep=self.llm_client.extra_message_keys)
 
     def _apply_persistent_message_edits(
-        self, messages: list[MessageDict], iteration: int
+        self, messages: list[dict[str, Any]], iteration: int
     ) -> None:
         """Apply the last query's *persistent* message edits to the carried-forward buffer.
 
@@ -427,7 +426,7 @@ class Agent:
                 )
 
     @staticmethod
-    def _stamp_seed_provenance(messages: list[MessageDict]) -> None:
+    def _stamp_seed_provenance(messages: list[dict[str, Any]]) -> None:
         """Stamp every message in the initial seed as ``MessageKind.SEED``.
 
         ``messages`` is exactly ``render_initial_message_list``'s output, taken before any
@@ -444,7 +443,7 @@ class Agent:
             set_provenance(message, MessageProvenance(MessageKind.SEED))
 
     def _stamp_back_tokens(
-        self, messages: list[MessageDict], assistant_message: MessageDict
+        self, messages: list[dict[str, Any]], assistant_message: dict[str, Any]
     ) -> None:
         """Copy a token-native response's per-message token stamps onto the buffer.
 
@@ -515,7 +514,7 @@ class Agent:
 
     def _record_response_and_parse(
         self,
-        messages: list[MessageDict],
+        messages: list[dict[str, Any]],
         response_content: str,
         invoke_id: str,
         iteration: int,
@@ -536,7 +535,7 @@ class Agent:
         There is exactly one outcome: ``parse`` has no failure mode, so there is no second
         return shape for a caller to discriminate against.
         """
-        assistant_message: MessageDict = {
+        assistant_message: dict[str, Any] = {
             "role": "assistant",
             "content": response_content,
         }
@@ -639,7 +638,7 @@ class Agent:
         self,
         iteration: int,
         depth: int,
-        messages: list[MessageDict],
+        messages: list[dict[str, Any]],
         state: object,
         invoke_id: str,
     ) -> ExecResult[Any]:
@@ -722,7 +721,7 @@ class Agent:
 
     def _append_observation_messages(
         self,
-        messages: list[MessageDict],
+        messages: list[dict[str, Any]],
         exec_result: Continue,
         iteration: int,
     ) -> None:
@@ -737,7 +736,7 @@ class Agent:
         """
         # #634 removed the budget-status / "enter your next REPL input" footer from every observation;
         # #657 tracks re-surfacing the budget half as a transient per-query addition.
-        new_messages: list[MessageDict] = list(
+        new_messages: list[dict[str, Any]] = list(
             self.protocol.render_observation(exec_result)
         )
         for message in new_messages:
@@ -864,7 +863,7 @@ class Agent:
         subinvoke: Subinvoke | None,
         repl_history_withheld: bool,
         is_async: bool,
-    ) -> tuple[object, list[MessageDict]]:
+    ) -> tuple[object, list[dict[str, Any]]]:
         """Build this invoke's REPL state and opening messages, or take up ``thread``'s.
 
         Shared by the sync and async paths. ``inputs`` are the committed inputs (after the
@@ -927,7 +926,7 @@ class Agent:
         subinvoke: Subinvoke | None,
         repl_history_withheld: bool,
         is_async: bool,
-    ) -> tuple[object, list[MessageDict]]:
+    ) -> tuple[object, list[dict[str, Any]]]:
         """Open this invoke's turn in ``thread``: bind its inputs in the thread's REPL state
         and append the user message that renders them. See :class:`~jaz._thread.Thread` for
         what the first invoke fixed."""
@@ -1095,7 +1094,7 @@ class Agent:
             # failure building them must not discard the supplied result. They stay None on that
             # path; the loop below breaks on `span.supplied` before it would read either.
             state: object | None = None
-            messages: list[MessageDict] | None = None
+            messages: list[dict[str, Any]] | None = None
             if span.supplied is None:
                 state, messages = self._open_session(
                     thread,
@@ -1219,7 +1218,7 @@ class Agent:
 
     async def _aquery_with_messages(
         self,
-        messages: list[MessageDict],
+        messages: list[dict[str, Any]],
         *,
         iteration: int,
         depth: int,
@@ -1264,7 +1263,7 @@ class Agent:
         self,
         iteration: int,
         depth: int,
-        messages: list[MessageDict],
+        messages: list[dict[str, Any]],
         state: object,
         invoke_id: str,
     ) -> ExecResult[Any]:
@@ -1384,7 +1383,7 @@ class Agent:
             # (the sync path documents why); they stay None for a supplied invoke, which the loop
             # below short-circuits before reading either.
             state: object | None = None
-            messages: list[MessageDict] | None = None
+            messages: list[dict[str, Any]] | None = None
             if span.supplied is None:
                 state, messages = self._open_session(
                     thread,
