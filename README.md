@@ -1,6 +1,6 @@
 # JAZ
 
-A Python framework for building and optimizing LLM-agents through intelligent, iterative execution.
+An LLM with arbitrary Python objects as inputs/output. A minimalist agent framework with maximal expressivity.
 
 [Website](https://jaz-lang.ai) · [Blog](https://jaz-lang.ai/blog/harness-as-a-language/) · [Discord](https://discord.gg/dBrJmSPW5x) · [X (Twitter)](https://x.com/jaz_lang_ai)
 
